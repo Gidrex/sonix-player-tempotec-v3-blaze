@@ -54,6 +54,7 @@
 #include "src/system/streaming/qobuzcache.h"
 #include "src/system/streaming/qobuzsync.h"
 #include "src/system/streaming/tidalcache.h"
+#include "src/system/streaming/yandexcache.h"
 #include "src/system/streaming/tidalsync.h"
 #include "src/system/core/utils.h"
 #include "src/system/core/frameprof.h"
@@ -1309,7 +1310,7 @@ static bool playing_local_file(const device_state_t *state) {
 		return false;
 	}
 	const char *f = state->current_file;
-	return !qobuzcache_owns(f) && !tidalcache_owns(f) && !podcastcache_is_episode(f) && !dlna_owns_path(f) &&
+	return !qobuzcache_owns(f) && !tidalcache_owns(f) && !yandexcache_owns(f) && !podcastcache_is_episode(f) && !dlna_owns_path(f) &&
 		   !dlna_owns_playback();
 }
 
@@ -4199,6 +4200,8 @@ static void update_fav_button(void) {
 		// device_state_prefetch); the database otherwise.
 		if (!state.current_file[0]) {
 			starred = false;
+		} else if (yandexcache_owns(state.current_file)) {
+			starred = true; // this integration currently plays the account favorites
 		} else if (!device_state_prefetched_fav(state.current_file, &starred)) {
 			starred = library_fav_contains(state.current_file);
 		}
@@ -4249,6 +4252,11 @@ static void tidal_fav_done(bool ok, const char *error, void *user) {
 
 static void fav_btn_event_cb(lv_event_t *e) {
 	(void)e;
+	device_state_t yandex_state;
+	device_state_get(&yandex_state);
+	if (yandexcache_owns(yandex_state.current_file)) {
+		gui_notify_popup("Manage favorites in the Yandex Music app"); return;
+	}
 
 	radio_station_t station;
 	if (radio_current_station(&station)) {
@@ -4400,7 +4408,7 @@ static void update_format_label(const device_state_t *state) {
 		// AAC) the real average stands in -- but only once the download has
 		// finished, for the reason just given.
 		struct stat st;
-		if (kbps <= 0 && !qobuzcache_owns(state->current_file) && !tidalcache_owns(state->current_file) &&
+		if (kbps <= 0 && !qobuzcache_owns(state->current_file) && !tidalcache_owns(state->current_file) && !yandexcache_owns(state->current_file) &&
 			state->progress_total_secs > 0.5 && stat(state->current_file, &st) == 0 && st.st_size > 0) {
 			kbps = (int)((double)st.st_size * 8.0 / state->progress_total_secs / 1000.0 + 0.5);
 		}

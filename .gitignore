@@ -43,3 +43,13 @@ sonix-packer/sonix_launch
 
 sonix-player/sonix_charge
 sonix-packer/sonix_charge
+
+# Personal Yandex Music sessions and microSD token imports.
+yandex_session.token
+yandex_session.token.tmp
+yandex-token
+
+# Target build downloads and generated firmware artifacts.
+sonix-player/tmp/
+sonix-player/freetype-target/
+artifacts/

@@ -824,7 +824,7 @@ bool http_request(const char *url, const http_req_t *req, char **out, size_t *ou
 			snprintf(last_final_url, sizeof(last_final_url), "%s", current);
 			return true;
 		}
-		if (status < 300 || status >= 400 || !location[0]) {
+		if (req->no_redirects || status < 300 || status >= 400 || !location[0]) {
 			return false;
 		}
 

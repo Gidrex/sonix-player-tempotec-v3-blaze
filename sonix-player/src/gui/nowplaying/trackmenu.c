@@ -32,6 +32,7 @@
 #include "src/system/streaming/podcastcache.h"
 #include "src/system/streaming/qobuzcache.h"
 #include "src/system/streaming/tidalcache.h"
+#include "src/system/streaming/yandexcache.h"
 #include "src/system/library/library.h"
 #include "src/system/playback/playlist.h"
 #include "src/system/core/utils.h"
@@ -1508,7 +1509,7 @@ static void details_fill(const char *file, const song_metadata_t *tags, int bits
 	// duration, which is how dense the file is. Lossy files already carry it in
 	// the row above, and for a streamed track the cache file may be half
 	// downloaded, making the number meaningless.
-	if (!lossy && !qobuzcache_owns(file) && !tidalcache_owns(file) && duration_secs > 0.5) {
+	if (!lossy && !qobuzcache_owns(file) && !tidalcache_owns(file) && !yandexcache_owns(file) && duration_secs > 0.5) {
 		struct stat st_kbps;
 		if (stat(file, &st_kbps) == 0 && st_kbps.st_size > 0) {
 			int avg = (int)((double)st_kbps.st_size * 8.0 / duration_secs / 1000.0 + 0.5);
@@ -1538,7 +1539,7 @@ static void details_fill(const char *file, const song_metadata_t *tags, int bits
 	// which may still be downloading -- a number that grows on screen by itself
 	// and describes the download, not the track.
 	struct stat st;
-	if (!qobuzcache_owns(file) && !tidalcache_owns(file) && stat(file, &st) == 0) {
+	if (!qobuzcache_owns(file) && !tidalcache_owns(file) && !yandexcache_owns(file) && stat(file, &st) == 0) {
 		snprintf(buffer, sizeof(buffer), "%.1f MB", st.st_size / (1024.0 * 1024.0));
 		details_add_row("trackmenu_size", buffer);
 	}
@@ -1550,6 +1551,8 @@ static void details_fill(const char *file, const song_metadata_t *tags, int bits
 		details_add_row("trackmenu_source", "qobuz");
 	} else if (tidalcache_owns(file)) {
 		details_add_row("trackmenu_source", "tidal");
+	} else if (yandexcache_owns(file)) {
+		details_add_row("trackmenu_source", "Yandex Music");
 	} else {
 		details_add_row("trackmenu_file", details_card_path(file));
 	}
@@ -1620,7 +1623,7 @@ static void details_rebuild(void) {
 	// As in the player: when the file declares no bitrate, fall back to the real
 	// average, but only for a local file -- a streamed one may still be half
 	// downloaded and the number would climb by itself.
-	if (lossy && kbps <= 0 && !qobuzcache_owns(state.current_file) && !tidalcache_owns(state.current_file) &&
+	if (lossy && kbps <= 0 && !qobuzcache_owns(state.current_file) && !tidalcache_owns(state.current_file) && !yandexcache_owns(state.current_file) &&
 		state.progress_total_secs > 0.5) {
 		struct stat st_lossy;
 		if (stat(state.current_file, &st_lossy) == 0 && st_lossy.st_size > 0) {
@@ -1723,6 +1726,9 @@ static void add_to_playlist_cb(void *user) {
 		return;
 	}
 	player_sheet_close(false);
+	if (yandexcache_owns(state.current_file)) {
+		gui_notify_popup("Manage Yandex Music playlists in the Yandex Music app"); return;
+	}
 	playlistpage_add_track(state.current_file);
 	switcher_set_player_return(playlistpage_screen);
 }

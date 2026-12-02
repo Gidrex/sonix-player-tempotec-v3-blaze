@@ -109,6 +109,10 @@ typedef struct {
 	// never NULL, so the caller always frees the same way.
 	bool allow_empty_body;
 
+	// Authenticated API calls may forbid redirects altogether so credentials
+	// cannot be forwarded to a different host or downgraded to plain HTTP.
+	bool no_redirects;
+
 } http_req_t;
 
 // Like http_get_ex(), but with the method and body chosen by the caller.

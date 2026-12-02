@@ -23,6 +23,7 @@
 #include "src/system/streaming/qobuzcache.h"
 #include "src/system/streaming/radio.h"
 #include "src/system/streaming/tidalcache.h"
+#include "src/system/streaming/yandexcache.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -151,7 +152,7 @@ static bool remember_enabled(void) { return config_get_int("player", "remember_t
 // position, and a streaming cache file will not exist at the next boot.
 static bool remember_worth_saving(const device_state_t *state) {
 	return !state->live && state->current_file[0] && !qobuzcache_owns(state->current_file) &&
-		   !tidalcache_owns(state->current_file);
+		   !tidalcache_owns(state->current_file) && !yandexcache_owns(state->current_file);
 }
 
 void device_state_remember_restored(const char *path, double position) {
@@ -550,7 +551,7 @@ static prefetch_slot_t *prefetch_find(const char *path) {
 // Files that are still being written (a streaming cache) or that are not
 // files at all must never be read ahead of time.
 static bool prefetch_allowed(const char *path) {
-	return path[0] == '/' && !qobuzcache_owns(path) && !tidalcache_owns(path) && !podcastcache_is_episode(path);
+	return path[0] == '/' && !qobuzcache_owns(path) && !tidalcache_owns(path) && !yandexcache_owns(path) && !podcastcache_is_episode(path);
 }
 
 static void *prefetch_thread(void *arg) {
@@ -785,7 +786,7 @@ static void queue_persist(void) {
 		// empty themselves) and the next boot would restore a queue of paths
 		// that no longer exist, mixed in with the user's own tracks. Both
 		// services, for the same reason.
-		if (qobuzcache_owns(path) || tidalcache_owns(path)) {
+		if (qobuzcache_owns(path) || tidalcache_owns(path) || yandexcache_owns(path)) {
 			from_stream = true;
 			break;
 		}

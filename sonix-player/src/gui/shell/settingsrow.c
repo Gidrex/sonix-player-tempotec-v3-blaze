@@ -624,6 +624,10 @@ typedef struct {
 	void *user_data;
 } row_action_t;
 
+static void row_action_deleted_cb(lv_event_t *e) {
+	free(lv_event_get_user_data(e));
+}
+
 static void row_clicked_cb(lv_event_t *e) {
 	row_action_t *action = lv_event_get_user_data(e);
 	if (!action || !action->cb) {
@@ -696,12 +700,13 @@ lv_obj_t *settingsrow_add(lv_obj_t *parent, const char *name, lv_obj_t **value_o
 	// on a row and not only in the gaps between rows.
 	lv_obj_set_event_bubble(row, true);
 
-	// Rows live for the whole run, so these action records are never freed.
+	// Dynamic streaming lists rebuild their rows; the action follows the row lifetime.
 	row_action_t *action = malloc(sizeof(*action));
 	if (action) {
 		action->cb = cb;
 		action->user_data = user_data;
 		lv_obj_add_event_cb(row, row_clicked_cb, LV_EVENT_CLICKED, action);
+		lv_obj_add_event_cb(row, row_action_deleted_cb, LV_EVENT_DELETE, action);
 	}
 
 	lv_obj_t *label = lv_label_create(row);

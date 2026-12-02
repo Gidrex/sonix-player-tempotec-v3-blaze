@@ -127,9 +127,15 @@ Sonix builds as described in [UPSTREAM-README.md](UPSTREAM-README.md)
 (`make target` in `sonix-player/`, Rockbox MIPS toolchain). `make target` draws
 the icons for the Blaze's 320 px wide panel, so it needs a Python with
 `cairosvg` (`ICON_PYTHON=/path/to/python` if `python3` lacks it). The packer builds
-the Blaze image from the **official v1.3 firmware** (SHA-256
-`5aa1bf262e9241737086076eef0f238e54e75ae226fa0c845d126de11ac01e95`), which is
-not redistributed here:
+The Yandex Music `.upt` is a local build artifact and is not tracked in this
+source repository. The build used the author's published v1.3 **Stock + Fixes**
+base image (LDAC and Bluetooth fixes), because HiBy's OTA server did not
+respond. The input SHA-256 was
+`5ce109414e739546ed19d5cc74ad9b92e5a58f8545d5d3a482f673934a5929af`; its two
+changes are also applied by the packer. To reproduce the Blaze image, obtain
+that base from the author's release, place it in `sonix-packer/` as
+`v3_analog_2025_original.upt`, and run the packer with the MIPS binaries from
+`make target`.
 
 ```
 sonix-packer/
@@ -156,6 +162,9 @@ see "Streaming keys" in the upstream README.
   toolchain, a few seconds. GitHub runs it on every push to `blaze-port`.
 - `make target` ends with `make check-abi`, which refuses a binary that asks
   for anything newer than the device's glibc 2.22.
+- The [Yandex Music integration](sonix-player/docs/yandex-music.md) adds
+  favorite-track streaming and token import. Host tests and firmware packaging
+  are complete; the local image has not been tested on a physical Blaze.
 - Where things live: `src/gui/` is the interface (one folder per area,
   `nowplaying/`, `settings/`, `shell/`...), `src/system/` the rest (playback,
   library, devices, network); the tree is described in

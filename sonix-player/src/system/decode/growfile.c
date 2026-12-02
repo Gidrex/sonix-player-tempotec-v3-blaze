@@ -261,9 +261,12 @@ size_t growfile_read(growfile_t *g, void *out, size_t bytes) {
 
 		long need = g->pos + (long)(bytes - got);
 		long available = wait_for_bytes(g, need);
-		if (available < 0 || available <= g->pos) {
-			break; // nobody is writing it any more, or it did not grow
+		if (available >= 0 && available <= g->pos) {
+			break; // the writer did not grow the file
 		}
+		// A writer can flush its last chunk and finish between fread() and
+		// this wait. Its slot is then gone (available == -1), but those final
+		// bytes still need to be read from disk after clearing stdio's EOF.
 
 		// A short fread leaves the stream at end-of-file; without clearing it
 		// every later read returns zero no matter how much data arrived.

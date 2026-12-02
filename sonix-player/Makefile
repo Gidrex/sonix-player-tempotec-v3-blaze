@@ -151,7 +151,7 @@ TARGET_COLD_PATTERNS = build_target/system/db/% build_target/system/library/% bu
 					   build_target/gui/streaming/% build_target/gui/settings/% build_target/gui/ebook/% \
 					   build_target/system/ebook/% build_target/system/lastfm/% \
 					   build_target/system/streaming/podcast% build_target/system/streaming/qobuz% \
-					   build_target/system/streaming/tidal% build_target/system/streaming/opml.o \
+					   build_target/system/streaming/tidal% build_target/system/streaming/yandex% build_target/system/streaming/opml.o \
 					   build_target/system/streaming/onair.o
 TARGET_OPT = $(TARGET_DEFAULT_OPT)
 $(TARGET_HOT_PATTERNS): TARGET_OPT = $(TARGET_HOT_OPT)
@@ -474,6 +474,7 @@ test:
 	$(CC) -O2 -Wall -I. tools/direct_selftest.c src/system/audio/eq.c src/system/audio/replaygain.c \
 		src/system/core/config.c -lpthread -lm -o $(TEST_DIR)/direct_selftest
 	$(TEST_DIR)/direct_selftest $(TEST_DIR) > $(TEST_DIR)/direct_selftest.log 2>&1
+	$(MAKE) -f tools/yandex.mk test
 	@echo "test: all self-checks passed."
 
 # The flags every target object was compiled with, the optimisation levels
