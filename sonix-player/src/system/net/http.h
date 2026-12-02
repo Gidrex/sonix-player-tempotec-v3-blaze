@@ -29,6 +29,10 @@
 // descriptive agent of the form appname/version.
 #define HTTP_USER_AGENT "SonixPlayer/1.0"
 
+// An explicit service route survives redirects, even to a different CDN host.
+// Zero/default is direct, so unrelated streaming services retain their routing.
+typedef enum { HTTP_ROUTE_DIRECT = 0, HTTP_ROUTE_TIDAL } http_route_t;
+
 // Fetches `url` into a freshly malloc'd, NUL-terminated buffer. The caller
 // frees it. `out_len` may be NULL. Redirects (301/302/303/307/308) are
 // followed, up to HTTP_MAX_REDIRECTS, and may cross between http and https in
@@ -40,6 +44,11 @@
 #define HTTP_MAX_REDIRECTS 5
 bool http_get(const char *url, char **out, size_t *out_len, size_t limit, int timeout_secs);
 
+// Uses [tidal] proxy_url/proxy_username/proxy_password for HTTP_ROUTE_TIDAL.
+// An empty proxy_url preserves direct operation; an invalid/unavailable
+// configured proxy fails without a direct fallback.
+bool http_get_routed(const char *url, http_route_t route, char **out, size_t *out_len, size_t limit, int timeout_secs);
+
 // The same, for callers talking to an API rather than a radio station.
 //
 //   extra_headers   lines already terminated with "\r\n", one per header, or
@@ -49,8 +58,7 @@ bool http_get(const char *url, char **out, size_t *out_len, size_t limit, int ti
 //                   be shown instead of a generic failure. 5xx and empty bodies
 //                   remain failures.
 //   status_out      the status code, or NULL.
-bool http_get_ex(const char *url, const char *extra_headers, bool want_error_body, char **out, size_t *out_len,
-				 size_t limit, int timeout_secs, int *status_out);
+bool http_get_ex(const char *url, const char *extra_headers, bool want_error_body, char **out, size_t *out_len, size_t limit, int timeout_secs, int *status_out);
 
 // Where the request ended up, which is not always where it started: radio CDNs
 // answer an HLS manifest with a 302 to an edge (msvdn.net does it every
@@ -113,13 +121,14 @@ typedef struct {
 	// cannot be forwarded to a different host or downgraded to plain HTTP.
 	bool no_redirects;
 
+	http_route_t route;
+
 } http_req_t;
 
 // Like http_get_ex(), but with the method and body chosen by the caller.
 // Redirects are followed as usual; a 303, and a 301/302 on a POST, become a GET
 // to the new destination, which is what browsers do and what servers expect.
-bool http_request(const char *url, const http_req_t *req, char **out, size_t *out_len, size_t limit, int timeout_secs,
-				  int *status_out);
+bool http_request(const char *url, const http_req_t *req, char **out, size_t *out_len, size_t limit, int timeout_secs, int *status_out);
 
 // How much is read at once while looking for the end of the headers. The
 // release-download redirect from github.com carries over 5 KB of them, with
@@ -173,6 +182,7 @@ typedef struct {
 // https://, the host does not resolve, the connection or the TLS handshake
 // fails, or the status is not 200.
 bool http_stream_open(http_stream_t *st, const char *url, int timeout_secs);
+bool http_stream_open_routed(http_stream_t *st, const char *url, http_route_t route, int timeout_secs);
 
 // Reads up to `len` bytes of *audio* into buf: any ICY metadata blocks in the
 // way are consumed and parsed out, never handed to the caller. Returns the

@@ -27,6 +27,10 @@
 typedef struct ssl_ctx_st SSL_CTX;
 typedef struct ssl_st SSL;
 typedef struct ssl_method_st SSL_METHOD;
+typedef struct bio_st BIO;
+typedef struct bio_method_st BIO_METHOD;
+#define BIO_C_SET_SSL 109
+#define BIO_NOCLOSE 0
 
 #define SSL_VERIFY_PEER 0x01
 
@@ -71,6 +75,11 @@ struct openssl_api {
 	SSL *(*SSL_new)(SSL_CTX *);
 	void (*SSL_free)(SSL *);
 	int (*SSL_set_fd)(SSL *, int fd);
+	void (*SSL_set_bio)(SSL *, BIO *, BIO *);
+	const BIO_METHOD *(*BIO_f_ssl)(void);
+	BIO *(*BIO_new)(const BIO_METHOD *);
+	long (*BIO_ctrl)(BIO *, int cmd, long larg, void *parg);
+	int (*BIO_free)(BIO *);
 	long (*SSL_ctrl)(SSL *, int cmd, long larg, void *parg);
 	int (*SSL_set1_host)(SSL *, const char *hostname);
 	int (*SSL_connect)(SSL *);
@@ -101,6 +110,7 @@ static char card_root[256];
 
 struct tls_conn {
 	SSL *ssl;
+	struct tls_conn *transport; // owned only after a successful nested handshake
 };
 
 // ---------------------------------------------------------------------------
@@ -151,6 +161,11 @@ static bool load_symbols(void) {
 	BIND(lib_ssl, SSL_new);
 	BIND(lib_ssl, SSL_free);
 	BIND(lib_ssl, SSL_set_fd);
+	BIND(lib_ssl, SSL_set_bio);
+	BIND(lib_ssl, BIO_f_ssl);
+	BIND(lib_crypto, BIO_new);
+	BIND(lib_crypto, BIO_ctrl);
+	BIND(lib_crypto, BIO_free);
 	BIND(lib_ssl, SSL_ctrl);
 	BIND(lib_ssl, SSL_set1_host);
 	BIND(lib_ssl, SSL_connect);
@@ -366,11 +381,11 @@ static void explain_failure(SSL *ssl, int ret, char *err, size_t err_size) {
 	}
 }
 
-tls_conn_t *tls_client(int fd, const char *hostname, char *err, size_t err_size) {
+static tls_conn_t *client(int fd, tls_conn_t *transport, const char *hostname, char *err, size_t err_size) {
 	if (err && err_size) {
 		err[0] = '\0';
 	}
-	if (fd < 0 || !hostname || !hostname[0]) {
+	if ((!transport && fd < 0) || !hostname || !hostname[0]) {
 		return NULL;
 	}
 	if (!ensure_loaded()) {
@@ -399,10 +414,23 @@ tls_conn_t *tls_client(int fd, const char *hostname, char *err, size_t err_size)
 	//   certificate against the requested one. Without it a valid certificate
 	//   for any other domain would sail through, and the whole exercise would
 	//   be pointless.
-	api.SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name, (void *)hostname);
-	api.SSL_set1_host(ssl, hostname);
-
-	if (api.SSL_set_fd(ssl, fd) != 1) {
+	bool attached = false;
+	if (transport) {
+		// The SSL BIO forwards inner encrypted records through the outer TLS
+		// session. BIO_NOCLOSE keeps that session owned by tls_conn, including
+		// handshake failure paths. SSL_free owns and frees the BIO itself.
+		BIO *bio = api.BIO_new(api.BIO_f_ssl());
+		if (bio && api.BIO_ctrl(bio, BIO_C_SET_SSL, BIO_NOCLOSE, transport->ssl) == 1) {
+			api.SSL_set_bio(ssl, bio, bio);
+			attached = true;
+		} else if (bio) {
+			api.BIO_free(bio);
+		}
+	} else {
+		attached = api.SSL_set_fd(ssl, fd) == 1;
+	}
+	if (!attached || api.SSL_ctrl(ssl, SSL_CTRL_SET_TLSEXT_HOSTNAME, TLSEXT_NAMETYPE_host_name,
+								(void *)hostname) != 1 || api.SSL_set1_host(ssl, hostname) != 1) {
 		api.SSL_free(ssl);
 		if (err) {
 			snprintf(err, err_size, "%s", tr("tls_handshake_failed"));
@@ -425,7 +453,19 @@ tls_conn_t *tls_client(int fd, const char *hostname, char *err, size_t err_size)
 		return NULL;
 	}
 	c->ssl = ssl;
+	c->transport = transport;
 	return c;
+}
+
+tls_conn_t *tls_client(int fd, const char *hostname, char *err, size_t err_size) {
+	return client(fd, NULL, hostname, err, err_size);
+}
+
+tls_conn_t *tls_client_over(tls_conn_t *transport, const char *hostname, char *err, size_t err_size) {
+	if (!transport) {
+		return NULL;
+	}
+	return client(-1, transport, hostname, err, err_size);
 }
 
 int tls_read(tls_conn_t *c, void *buf, int len) {
@@ -477,5 +517,6 @@ void tls_free(tls_conn_t *c) {
 		api.SSL_shutdown(c->ssl);
 		api.SSL_free(c->ssl);
 	}
+	tls_free(c->transport);
 	free(c);
 }

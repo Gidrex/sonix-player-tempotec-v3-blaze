@@ -62,6 +62,11 @@ typedef struct tls_conn tls_conn_t;
 // player. The socket is left alone: the caller still owns and closes it.
 tls_conn_t *tls_client(int fd, const char *hostname, char *err, size_t err_size);
 
+// TLS to an origin inside an existing TLS tunnel (HTTPS CONNECT proxy).
+// Success transfers ownership of transport to the returned connection;
+// failure leaves transport owned by the caller. The fd remains caller-owned.
+tls_conn_t *tls_client_over(tls_conn_t *transport, const char *hostname, char *err, size_t err_size);
+
 // Same shapes as recv()/send(): >0 bytes moved, 0 for a clean end of stream,
 // -1 on error (a socket timeout included).
 int tls_read(tls_conn_t *c, void *buf, int len);

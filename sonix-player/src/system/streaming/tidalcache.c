@@ -612,7 +612,7 @@ void tidalcache_write_sidecars(long track_id, const char *mime, const char *titl
 
 	char *body = NULL;
 	size_t len = 0;
-	if (!http_get(cover_url, &body, &len, 4 * 1024 * 1024, FETCH_TIMEOUT_SECS) || !body) {
+	if (!http_get_routed(cover_url, HTTP_ROUTE_TIDAL, &body, &len, 4 * 1024 * 1024, FETCH_TIMEOUT_SECS) || !body) {
 		const char *why = http_last_error();
 		fprintf(stderr, "tidalcache: cover '%s' not downloaded: %s\n", cover_url,
 				why && why[0] ? why : "no reason given");
@@ -835,7 +835,7 @@ static bool pump_dash(download_t *d, int count, bool *finished) {
 
 		char *body = NULL;
 		size_t len = 0;
-		if (!http_get(url, &body, &len, SEGMENT_LIMIT, FETCH_TIMEOUT_SECS) || !body) {
+		if (!http_get_routed(url, HTTP_ROUTE_TIDAL, &body, &len, SEGMENT_LIMIT, FETCH_TIMEOUT_SECS) || !body) {
 			fprintf(stderr, "tidalcache: segment %d did not arrive\n", d->next_segment);
 			free(body);
 			return false;
@@ -914,7 +914,7 @@ static bool start_dash(download_t *d, bool *consumed, char *out, size_t size) {
 	// done, and saying so now beats discovering it at the first frame.
 	char *init = NULL;
 	size_t init_len = 0;
-	if (!http_get(d->stream.init_url, &init, &init_len, SEGMENT_LIMIT, FETCH_TIMEOUT_SECS) || !init) {
+	if (!http_get_routed(d->stream.init_url, HTTP_ROUTE_TIDAL, &init, &init_len, SEGMENT_LIMIT, FETCH_TIMEOUT_SECS) || !init) {
 		const char *why = http_last_error();
 		set_error(why && why[0] ? why : tr("tidal_cannot_reach_tidal"));
 		free(init);
@@ -987,7 +987,7 @@ static bool start_dash(download_t *d, bool *consumed, char *out, size_t size) {
 }
 
 static bool start_file(download_t *d, bool *consumed, int duration_secs, char *out, size_t size) {
-	if (!http_stream_open(&d->http, d->stream.url, FETCH_TIMEOUT_SECS)) {
+	if (!http_stream_open_routed(&d->http, d->stream.url, HTTP_ROUTE_TIDAL, FETCH_TIMEOUT_SECS)) {
 		const char *why = http_last_error();
 		fprintf(stderr, "tidalcache: %ld does not open%s%s\n", d->track_id, why && why[0] ? ": " : "",
 				why && why[0] ? why : "");

@@ -426,6 +426,7 @@ static bool auth_post(const char *path, const char *form, char **body, json_doc_
 	snprintf(url, sizeof(url), "%s/%s", auth_url, path);
 
 	http_req_t req = {
+		.route = HTTP_ROUTE_TIDAL,
 		.method = "POST",
 		.body = form,
 		// All three endpoints expect a form body, which is also http_request's
@@ -574,6 +575,7 @@ static bool api_call(const char *url, char **body, json_doc_t *doc) {
 		// know) that path never recovered: every request failed with what looked
 		// like a network error, forever, until the account was signed out by hand.
 		http_req_t req = {
+		.route = HTTP_ROUTE_TIDAL,
 			.extra_headers = headers,
 			.want_error_body = true,
 			.allow_empty_body = true,
@@ -644,6 +646,7 @@ static bool api_write(const char *method, const char *url, const char *form) {
 		build_headers(headers, sizeof(headers));
 
 		http_req_t req = {
+		.route = HTTP_ROUTE_TIDAL,
 			.method = method,
 			.extra_headers = headers,
 			.body = form,
@@ -1780,6 +1783,7 @@ bool tidal_playlist_create(const char *name, char *out_id, size_t out_size) {
 	// really was created on the account while the user was told it had failed --
 	// with the uuid lost, so the tracks meant for it vanished silently.
 	http_req_t req = {
+		.route = HTTP_ROUTE_TIDAL,
 		.method = "POST",
 		.extra_headers = headers,
 		.body = form,
@@ -1865,6 +1869,7 @@ bool tidal_playlist_add_track(const char *playlist_id, long track_id) {
 	}
 
 	http_req_t req = {
+		.route = HTTP_ROUTE_TIDAL,
 		.method = "POST",
 		.extra_headers = headers,
 		.body = form,

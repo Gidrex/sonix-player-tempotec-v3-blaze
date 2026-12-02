@@ -179,3 +179,7 @@ GPL-3.0, like upstream ([LICENSE](LICENSE)). Sonix Player is the work of
 thanks at the end of [UPSTREAM-README.md](UPSTREAM-README.md). The Blaze port
 is by [@carmine-bin](https://github.com/carmine-bin). Not affiliated with
 TempoTec or HiBy.
+
+The [Tidal HTTPS proxy](sonix-player/docs/tidal-proxy.md) routes Tidal through a
+configured server without installing a VPN on the player. Deployment and
+personalized credentials are managed in the separate Jura infrastructure repo.

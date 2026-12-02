@@ -457,7 +457,7 @@ TEST_DIR = build_test
 IMAGE_TEST_SRCS = src/system/image/art_shrink.c src/system/image/jpeg_scaled.c src/system/image/png_scaled.c \
 				  src/system/image/png_write.c src/system/image/stb_image_impl.c
 
-.PHONY: test
+.PHONY: test test-network
 test:
 	@mkdir -p $(TEST_DIR)
 	$(CC) -O2 -Wall -DHOST_BUILD -I. -I$(LVGL_DIR) tools/batterystats_selftest.c -lm -o $(TEST_DIR)/batterystats_selftest
@@ -475,7 +475,14 @@ test:
 		src/system/core/config.c -lpthread -lm -o $(TEST_DIR)/direct_selftest
 	$(TEST_DIR)/direct_selftest $(TEST_DIR) > $(TEST_DIR)/direct_selftest.log 2>&1
 	$(MAKE) -f tools/yandex.mk test
+	$(MAKE) test-network
 	@echo "test: all self-checks passed."
+
+test-network:
+	@mkdir -p $(TEST_DIR)
+	$(CC) -O1 -g -Wall -Wextra -Werror -I. tools/http_proxy_probe.c src/system/net/http.c \
+		src/system/net/tls.c src/system/core/config.c -ldl -lpthread -lresolv -o $(TEST_DIR)/http_proxy_probe
+	python3 tools/http_proxy_selftest.py $(TEST_DIR)/http_proxy_probe
 
 # The flags every target object was compiled with, the optimisation levels
 # included. Rewritten only when they differ, so a change of flags rebuilds

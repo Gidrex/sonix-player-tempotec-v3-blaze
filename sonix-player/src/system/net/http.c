@@ -2,17 +2,20 @@
 
 #include "http.h"
 
-#include "src/system/net/tls.h"
+#include "src/system/core/config.h"
 #include "src/system/core/lang.h"
+#include "src/system/net/tls.h"
+#include <ctype.h>
+#include <time.h>
 
 #include <stdarg.h>
 
 #include <errno.h>
 #include <netdb.h>
-#include <pthread.h>
-#include <resolv.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <pthread.h>
+#include <resolv.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,9 +43,7 @@ static __thread char last_final_url[2600];
 
 const char *http_last_final_url(void) { return last_final_url; }
 
-static void clear_last_error(void) {
-	last_error[0] = '\0';
-}
+static void clear_last_error(void) { last_error[0] = '\0'; }
 
 static void set_last_error(const char *fmt, ...) {
 	va_list ap;
@@ -51,9 +52,7 @@ static void set_last_error(const char *fmt, ...) {
 	va_end(ap);
 }
 
-const char *http_last_error(void) {
-	return last_error[0] ? last_error : NULL;
-}
+const char *http_last_error(void) { return last_error[0] ? last_error : NULL; }
 
 // ---------------------------------------------------------------------------
 // URL handling
@@ -127,8 +126,7 @@ char *http_url_encode(const char *in, char *out, size_t out_size) {
 	size_t o = 0;
 	for (size_t i = 0; in && in[i] && o + 4 < out_size; i++) {
 		unsigned char c = (unsigned char)in[i];
-		bool safe = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' ||
-					c == '_' || c == '.' || c == '~';
+		bool safe = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~';
 		if (safe) {
 			out[o++] = (char)c;
 		} else {
@@ -288,21 +286,143 @@ static void conn_close(conn_t *c) {
 	}
 }
 
+// Proxy credentials are used only inside verified TLS to the proxy, and never
+// copied into the origin request or printed. Keep their temporary lifetime short.
+static void wipe_secret(void *ptr, size_t size) {
+	volatile unsigned char *p = ptr;
+	while (size--)
+		*p++ = 0;
+}
+
+static bool proxy_auth(char *out, size_t size) {
+	const char *user = config_get("tidal", "proxy_username", "");
+	const char *pass = config_get("tidal", "proxy_password", "");
+	if (!user[0] || !pass[0] || strchr(user, ':') || strlen(user) > 127 || strlen(pass) > 255)
+		return false;
+	char raw[384];
+	int len = snprintf(raw, sizeof(raw), "%s:%s", user, pass);
+	if (len <= 0 || (size_t)len >= sizeof(raw) || ((size_t)len + 2) / 3 * 4 + 1 > size) {
+		wipe_secret(raw, sizeof(raw));
+		return false;
+	}
+	static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	size_t pos = 0;
+	for (int i = 0; i < len; i += 3) {
+		unsigned v = (unsigned char)raw[i] << 16;
+		if (i + 1 < len)
+			v |= (unsigned char)raw[i + 1] << 8;
+		if (i + 2 < len)
+			v |= (unsigned char)raw[i + 2];
+		out[pos++] = alphabet[(v >> 18) & 63];
+		out[pos++] = alphabet[(v >> 12) & 63];
+		out[pos++] = i + 1 < len ? alphabet[(v >> 6) & 63] : '=';
+		out[pos++] = i + 2 < len ? alphabet[v & 63] : '=';
+	}
+	out[pos] = 0;
+	wipe_secret(raw, sizeof(raw));
+	return true;
+}
+
+static bool proxy_connect(conn_t *c, const url_t *origin, int timeout_secs) {
+	char auth[513] = "";
+	char request[1200];
+	if (!proxy_auth(auth, sizeof(auth))) {
+		set_last_error("%s", tr("http_proxy_config"));
+		return false;
+	}
+	int n = snprintf(request, sizeof(request), "CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\nProxy-Authorization: Basic %s\r\n\r\n", origin->host, origin->port, origin->host, origin->port, auth);
+	wipe_secret(auth, sizeof(auth));
+	bool sent = n > 0 && (size_t)n < sizeof(request) && conn_write_all(c, request, (size_t)n);
+	wipe_secret(request, sizeof(request));
+	if (!sent) {
+		set_last_error("%s", tr("http_proxy_failed"));
+		return false;
+	}
+
+	// Do not consume a byte of the origin's TLS stream after the blank line.
+	// Bound both header size and total time, including trickled headers.
+	char headers[4096];
+	size_t used = 0;
+	struct timespec start, now;
+	clock_gettime(CLOCK_MONOTONIC, &start);
+	bool complete = false;
+	while (used + 1 < sizeof(headers)) {
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		long remaining_ms = (long)timeout_secs * 1000 - (now.tv_sec - start.tv_sec) * 1000 - (now.tv_nsec - start.tv_nsec) / 1000000;
+		if (remaining_ms <= 0)
+			break;
+		struct timeval tv = {.tv_sec = remaining_ms / 1000, .tv_usec = (remaining_ms % 1000) * 1000};
+		setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+		if (conn_read(c, headers + used, 1) != 1)
+			break;
+		used++;
+		if (used >= 4 && memcmp(headers + used - 4, "\r\n\r\n", 4) == 0) {
+			complete = true;
+			break;
+		}
+	}
+	struct timeval tv = {.tv_sec = timeout_secs};
+	setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	headers[used] = 0;
+	int status = 0;
+	if (!complete || (strncmp(headers, "HTTP/1.1 ", 9) != 0 && strncmp(headers, "HTTP/1.0 ", 9) != 0) || sscanf(headers + 9, "%3d", &status) != 1 || status != 200 || headers[12] != ' ') {
+		if (status == 407)
+			set_last_error("%s", tr("http_proxy_auth"));
+		else
+			set_last_error("%s", tr("http_proxy_failed"));
+		return false;
+	}
+	return true;
+}
+
 // Connects and, for an https:// URL, completes the TLS handshake. `err` gets
 // the reason a handshake failed, which is worth carrying up: "expired
 // certificate" almost always means the device clock is wrong, and that is
 // something the user can fix.
-static bool conn_open(conn_t *c, const url_t *u, int timeout_secs, char *err, size_t err_size) {
+static bool conn_open(conn_t *c, const url_t *u, http_route_t route, int timeout_secs, char *err, size_t err_size) {
 	c->fd = -1;
 	c->tls = NULL;
 	if (err && err_size) {
 		err[0] = 0;
 	}
 
+	if (route != HTTP_ROUTE_DIRECT && route != HTTP_ROUTE_TIDAL)
+		return false;
+	const char *proxy_url = route == HTTP_ROUTE_TIDAL ? config_get("tidal", "proxy_url", "") : "";
+	if (proxy_url[0]) {
+		url_t proxy;
+		bool host_ok = true;
+		for (const unsigned char *p = (const unsigned char *)u->host; *p; p++) {
+			if (!isalnum(*p) && *p != '.' && *p != '-')
+				host_ok = false;
+		}
+		if (!u->secure || !host_ok || !url_parse(proxy_url, &proxy) || !proxy.secure || strcmp(proxy.path, "/") != 0 || strchr(proxy_url, '@') || strchr(proxy_url, '?') || strchr(proxy_url, '#')) {
+			set_last_error("%s", tr("http_proxy_config"));
+			return false;
+		}
+		c->fd = connect_to(proxy.host, proxy.port, timeout_secs);
+		if (c->fd < 0)
+			return false;
+		c->tls = tls_client(c->fd, proxy.host, err, err_size);
+		if (!c->tls || !proxy_connect(c, u, timeout_secs)) {
+			if (!last_error[0])
+				set_last_error("%s", err[0] ? err : tr("http_proxy_failed"));
+			conn_close(c);
+			return false;
+		}
+		tls_conn_t *inner = tls_client_over(c->tls, u->host, err, err_size);
+		if (!inner) {
+			set_last_error("%s", err[0] ? err : tr("http_proxy_failed"));
+			conn_close(c);
+			return false;
+		}
+		c->tls = inner; // owns the outer TLS connection too
+		return true;
+	}
+
 	c->fd = connect_to(u->host, u->port, timeout_secs);
 	if (c->fd < 0) {
-		fprintf(stderr, "http: cannot reach %s:%d (%s)\n", u->host, u->port,
-				http_last_error() ? http_last_error() : "?");
+		fprintf(stderr, "http: cannot reach %s:%d (%s)\n", u->host, u->port, http_last_error() ? http_last_error() : "?");
 		return false;
 	}
 
@@ -332,8 +452,7 @@ static bool conn_open(conn_t *c, const url_t *u, int timeout_secs, char *err, si
 // way to put it back on the socket.
 //
 // Returns the status code, or -1.
-static int read_headers(conn_t *c, char *headers, size_t headers_size, char *body, size_t body_size,
-						int *body_len) {
+static int read_headers(conn_t *c, char *headers, size_t headers_size, char *body, size_t body_size, int *body_len) {
 	size_t used = 0;
 	*body_len = 0;
 
@@ -617,9 +736,7 @@ static void host_header_value(const url_t *u, char *out, size_t size) {
 
 // One request/response, no redirect handling. `location` is filled when the
 // status is a redirect.
-static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *out_len, size_t limit,
-					 int timeout_secs, int *status_out, char *location, size_t location_size, char *err,
-					 size_t err_size) {
+static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *out_len, size_t limit, int timeout_secs, int *status_out, char *location, size_t location_size, char *err, size_t err_size) {
 	const char *method = req->method && req->method[0] ? req->method : "GET";
 	const char *extra_headers = req->extra_headers;
 	bool want_error_body = req->want_error_body;
@@ -630,7 +747,7 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 	}
 
 	conn_t conn;
-	if (!conn_open(&conn, u, timeout_secs, err, err_size)) {
+	if (!conn_open(&conn, u, req->route, timeout_secs, err, err_size)) {
 		return false;
 	}
 
@@ -648,10 +765,7 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 	char body_headers[128];
 	body_headers[0] = '\0';
 	if (req->body) {
-		snprintf(body_headers, sizeof(body_headers), "Content-Type: %s\r\nContent-Length: %zu\r\n",
-				 req->content_type && req->content_type[0] ? req->content_type
-														   : "application/x-www-form-urlencoded",
-				 body_len);
+		snprintf(body_headers, sizeof(body_headers), "Content-Type: %s\r\nContent-Length: %zu\r\n", req->content_type && req->content_type[0] ? req->content_type : "application/x-www-form-urlencoded", body_len);
 	}
 
 	char request[4096];
@@ -702,7 +816,7 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 	// success is read from the status code, and that code is 204.
 	bool ok_status = status == 200 || (req->allow_empty_body && status >= 200 && status < 300);
 	if (!ok_status && !(want_error_body && status >= 400 && status < 500)) {
-		fprintf(stderr, "http: %s%s -> status %d\n", u->host, u->path, status);
+		fprintf(stderr, "http: %s%s -> status %d\n", u->host, req->route == HTTP_ROUTE_TIDAL ? "" : u->path, status);
 		// The status goes into last_error as well as the log, so that a server
 		// that answered by saying no is not reported to the caller as silence.
 		if (!last_error[0]) {
@@ -715,8 +829,7 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 	body_t body = {.limit = limit};
 
 	char encoding[64];
-	bool chunked = header_value(headers, "Transfer-Encoding", encoding, sizeof(encoding)) &&
-				   strcasestr(encoding, "chunked") != NULL;
+	bool chunked = header_value(headers, "Transfer-Encoding", encoding, sizeof(encoding)) && strcasestr(encoding, "chunked") != NULL;
 
 	if (chunked) {
 		source_t src = {.conn = &conn, .lead = lead, .lead_len = (size_t)lead_len, .lead_pos = 0};
@@ -734,7 +847,7 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 				// Less than promised: the response is broken, not short.
 				// Delivering it anyway means half a JPEG or, worse, an audio
 				// segment with a hole in it, accepted as good and cached.
-				fprintf(stderr, "http: %s%s -> body cut short\n", u->host, u->path);
+				fprintf(stderr, "http: %s%s -> body cut short\n", u->host, req->route == HTTP_ROUTE_TIDAL ? "" : u->path);
 				conn_close(&conn);
 				free(body.data);
 				return false;
@@ -757,7 +870,7 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 			}
 			body.used = 0;
 		} else {
-			fprintf(stderr, "http: %s%s -> %d with no body\n", u->host, u->path, status);
+			fprintf(stderr, "http: %s%s -> %d with no body\n", u->host, req->route == HTTP_ROUTE_TIDAL ? "" : u->path, status);
 			return false;
 		}
 	}
@@ -770,18 +883,19 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 	return true;
 }
 
-bool http_get(const char *url, char **out, size_t *out_len, size_t limit, int timeout_secs) {
-	return http_get_ex(url, NULL, false, out, out_len, limit, timeout_secs, NULL);
+bool http_get(const char *url, char **out, size_t *out_len, size_t limit, int timeout_secs) { return http_get_ex(url, NULL, false, out, out_len, limit, timeout_secs, NULL); }
+
+bool http_get_routed(const char *url, http_route_t route, char **out, size_t *out_len, size_t limit, int timeout_secs) {
+	http_req_t req = {.route = route};
+	return http_request(url, &req, out, out_len, limit, timeout_secs, NULL);
 }
 
-bool http_get_ex(const char *url, const char *extra_headers, bool want_error_body, char **out, size_t *out_len,
-				 size_t limit, int timeout_secs, int *status_out) {
+bool http_get_ex(const char *url, const char *extra_headers, bool want_error_body, char **out, size_t *out_len, size_t limit, int timeout_secs, int *status_out) {
 	http_req_t req = {.extra_headers = extra_headers, .want_error_body = want_error_body};
 	return http_request(url, &req, out, out_len, limit, timeout_secs, status_out);
 }
 
-bool http_request(const char *url, const http_req_t *req, char **out, size_t *out_len, size_t limit, int timeout_secs,
-				  int *status_out) {
+bool http_request(const char *url, const http_req_t *req, char **out, size_t *out_len, size_t limit, int timeout_secs, int *status_out) {
 	static const http_req_t plain_get;
 	if (!req) {
 		req = &plain_get;
@@ -805,15 +919,14 @@ bool http_request(const char *url, const http_req_t *req, char **out, size_t *ou
 	for (int hop = 0; hop <= HTTP_MAX_REDIRECTS; hop++) {
 		url_t u;
 		if (!url_parse(current, &u)) {
-			set_last_error(tr("http_bad_address"), current);
+			set_last_error(tr("http_bad_address"), req->route == HTTP_ROUTE_TIDAL ? "Tidal" : current);
 			return false;
 		}
 
 		int status = 0;
 		char location[2048] = "";
 		char err[192] = "";
-		bool ok = get_once(&u, &hop_req, out, out_len, limit, timeout_secs, &status, location, sizeof(location), err,
-						   sizeof(err));
+		bool ok = get_once(&u, &hop_req, out, out_len, limit, timeout_secs, &status, location, sizeof(location), err, sizeof(err));
 		if (status_out) {
 			*status_out = status;
 		}
@@ -834,8 +947,7 @@ bool http_request(const char *url, const http_req_t *req, char **out, size_t *ou
 		// POST with its body to an address that just said "look elsewhere"
 		// can, at worst, write it twice. 307 and 308 exist to mean "repeat it
 		// as-is", so they change nothing here.
-		if (status == 303 || ((status == 301 || status == 302) && hop_req.method &&
-							  strcmp(hop_req.method, "GET") != 0 && strcmp(hop_req.method, "HEAD") != 0)) {
+		if (status == 303 || ((status == 301 || status == 302) && hop_req.method && strcmp(hop_req.method, "GET") != 0 && strcmp(hop_req.method, "HEAD") != 0)) {
 			hop_req.method = "GET";
 			hop_req.body = NULL;
 			hop_req.body_len = 0;
@@ -867,8 +979,7 @@ static conn_t stream_conn(http_stream_t *st) {
 	return c;
 }
 
-static bool stream_open_once(http_stream_t *st, const char *url, int timeout_secs, int *status_out,
-							 char *location, size_t location_size) {
+static bool stream_open_once(http_stream_t *st, const char *url, http_route_t route, int timeout_secs, int *status_out, char *location, size_t location_size) {
 	url_t u;
 	if (!url_parse(url, &u)) {
 		return false;
@@ -876,7 +987,7 @@ static bool stream_open_once(http_stream_t *st, const char *url, int timeout_sec
 
 	conn_t conn;
 	char err[192] = "";
-	if (!conn_open(&conn, &u, timeout_secs, err, sizeof(err))) {
+	if (!conn_open(&conn, &u, route, timeout_secs, err, sizeof(err))) {
 		return false;
 	}
 
@@ -930,9 +1041,7 @@ static bool stream_open_once(http_stream_t *st, const char *url, int timeout_sec
 	// does not end), a downloaded file does: this is what turns an endless
 	// spinner into a progress bar.
 	char length_text[32];
-	st->content_length = header_value(headers, "Content-Length", length_text, sizeof(length_text))
-							 ? strtol(length_text, NULL, 10)
-							 : 0;
+	st->content_length = header_value(headers, "Content-Length", length_text, sizeof(length_text)) ? strtol(length_text, NULL, 10) : 0;
 
 	header_value(headers, "icy-name", st->icy_name, sizeof(st->icy_name));
 	header_value(headers, "icy-genre", st->icy_genre, sizeof(st->icy_genre));
@@ -949,7 +1058,9 @@ static bool stream_open_once(http_stream_t *st, const char *url, int timeout_sec
 	return true;
 }
 
-bool http_stream_open(http_stream_t *st, const char *url, int timeout_secs) {
+bool http_stream_open(http_stream_t *st, const char *url, int timeout_secs) { return http_stream_open_routed(st, url, HTTP_ROUTE_DIRECT, timeout_secs); }
+
+bool http_stream_open_routed(http_stream_t *st, const char *url, http_route_t route, int timeout_secs) {
 	if (!st || !url) {
 		return false;
 	}
@@ -963,7 +1074,7 @@ bool http_stream_open(http_stream_t *st, const char *url, int timeout_secs) {
 	for (int hop = 0; hop <= HTTP_MAX_REDIRECTS; hop++) {
 		int status = 0;
 		char location[2048] = "";
-		if (stream_open_once(st, current, timeout_secs, &status, location, sizeof(location))) {
+		if (stream_open_once(st, current, route, timeout_secs, &status, location, sizeof(location))) {
 			return true;
 		}
 		if (status < 300 || status >= 400 || !location[0]) {

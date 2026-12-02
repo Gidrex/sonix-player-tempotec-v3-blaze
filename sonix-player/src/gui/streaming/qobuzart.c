@@ -8,9 +8,9 @@
 #include <string.h>
 #include <sys/stat.h>
 
-#include "src/system/net/http.h"
 #include "src/system/core/md5.h"
 #include "src/system/core/utils.h"
+#include "src/system/net/http.h"
 
 #define ART_DIR ".local/qobuz-art"
 #define ART_TIMEOUT_SECS 15
@@ -23,6 +23,7 @@
 typedef struct {
 	char url[QOBUZART_URL_MAX];
 	int size;
+	http_route_t route;
 
 	uint32_t generation; // bumped by every request and every release
 	bool pending;
@@ -94,7 +95,7 @@ static bool ensure_dir(void) {
 // Downloads unless already cached. Written to a temporary and renamed: a
 // half-written image -- power loss, network drop -- would otherwise stay there
 // forever, rejected by the decoder on every load.
-static bool fetch(const char *url, const char *path) {
+static bool fetch(const char *url, const char *path, http_route_t route) {
 	struct stat st;
 	if (stat(path, &st) == 0 && st.st_size > 0) {
 		return true;
@@ -105,7 +106,7 @@ static bool fetch(const char *url, const char *path) {
 
 	char *body = NULL;
 	size_t len = 0;
-	if (!http_get(url, &body, &len, ART_MAX_BYTES, ART_TIMEOUT_SECS) || !body || len == 0) {
+	if (!http_get_routed(url, route, &body, &len, ART_MAX_BYTES, ART_TIMEOUT_SECS) || !body || len == 0) {
 		// Log the URL and the full reason: a missing cover looks identical from
 		// the outside -- a grey note -- whether the network is down, the server
 		// answered 403, or the certificate failed to verify.
@@ -163,6 +164,7 @@ static void *worker_main(void *arg) {
 		char url[QOBUZART_URL_MAX];
 		memcpy(url, slot->url, sizeof(url));
 		int size = slot->size;
+		http_route_t route = slot->route;
 		uint32_t generation = slot->generation;
 
 		slot->pending = false;
@@ -173,7 +175,7 @@ static void *worker_main(void *arg) {
 		cover_image_t image;
 		memset(&image, 0, sizeof(image));
 		bool found = false;
-		if (art_path(url, path, sizeof(path)) && fetch(url, path)) {
+		if (art_path(url, path, sizeof(path)) && fetch(url, path, route)) {
 			found = cover_load_image_file(path, size, size, COVER_FIT_COVER, &image);
 			if (!found) {
 				// Downloaded but undecodable is a different fault from never
@@ -248,7 +250,9 @@ static void take_pool_locked(const void *owner) {
 	pool_owner = owner;
 }
 
-void qobuzart_request(const void *owner, int slot_index, const char *url, int size) {
+void qobuzart_request(const void *owner, int slot_index, const char *url, int size) { qobuzart_request_routed(owner, slot_index, url, size, HTTP_ROUTE_DIRECT); }
+
+void qobuzart_request_routed(const void *owner, int slot_index, const char *url, int size, http_route_t route) {
 	if (slot_index < 0 || slot_index >= QOBUZART_SLOTS || !url || !url[0] || size <= 0) {
 		return;
 	}
@@ -264,7 +268,7 @@ void qobuzart_request(const void *owner, int slot_index, const char *url, int si
 	// stops owning it, so without the found check reopening the same list would
 	// drop the request as already done with nothing left to hand over, and the
 	// rows would stay grey.
-	if (slot->done && slot->found && slot->size == size && strcmp(slot->url, url) == 0) {
+	if (slot->done && slot->found && slot->route == route && slot->size == size && strcmp(slot->url, url) == 0) {
 		pthread_mutex_unlock(&lock);
 		return;
 	}
@@ -272,6 +276,7 @@ void qobuzart_request(const void *owner, int slot_index, const char *url, int si
 	reset_locked(slot);
 	snprintf(slot->url, sizeof(slot->url), "%s", url);
 	slot->size = size;
+	slot->route = route;
 	slot->pending = true;
 	pthread_cond_signal(&wakeup);
 	pthread_mutex_unlock(&lock);
