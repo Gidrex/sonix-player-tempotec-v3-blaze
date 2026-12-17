@@ -36,6 +36,7 @@ bool chargescreen_mark(int mark) {
 #include "src/system/device/axpcharge.h"
 #include "src/system/device/bootlogo.h"
 #include "src/system/device/power.h"
+#include "src/system/device/usb.h"
 
 #define AXP_REG_STATUS1 0x00
 #define AXP_STATUS1_VBUS_GOOD 0x20
@@ -752,6 +753,25 @@ static bool wanted(void) {
 	return by_cable;
 }
 
+static void wifi_quiet(bool off) {
+	// S43wifi_bcm_init_config brings wlan0 up during rcS to configure its MAC;
+	// stock's hiby_player runs wifi_down.sh before entering its powered-off
+	// charge screen. Power the radio down here and unblock rfkill on exit if
+	// the user boots into the player so wifi_on.sh can bring wlan0 back up.
+	int rc = system(off ? "ifconfig wlan0 down 2>/dev/null; rfkill block wifi 2>/dev/null"
+						: "rfkill unblock wifi 2>/dev/null");
+	(void)rc;
+}
+
+// Note: Do NOT enter `mem` suspend while charging on the Blaze.
+// Blaze's stock kernel driver `tcs1421_add.ko` calls
+// `tcs1421_set_cfg(priv, "Source", 0)` inside `tcs1421_suspend()`, which
+// switches the USB-C CC pins from Sink (Rd) to Source (Rp) for the entire
+// duration of mem suspend. Any USB-C PD charger immediately drops VBUS to 0 V
+// (0 mA charging) until the SoC wakes and `tcs1421_resume()` restores Sink.
+// Staying awake with screen off, Wi-Fi powered down, and audio uninitialized
+// keeps VBUS alive at 2000 mA in / 1500 mA charge while drawing <100 mA idle.
+
 void chargescreen_run_if_wanted(void) {
 	if (!wanted()) {
 		return;
@@ -763,11 +783,27 @@ void chargescreen_run_if_wanted(void) {
 	font_open();
 	brightness = configured_brightness();
 	led(CHARGE_LED_RED);
+	bool led_ready = access("/tmp/.audio_loading", F_OK) != 0;
+	bool wifi_silenced = false;
+	if (access("/tmp/.wifi_loading", F_OK) != 0) {
+		wifi_quiet(true);
+		wifi_silenced = true;
+	}
+	// On models with cable charge policy (the Blaze), bind an empty gadget so
+	// axpcharge can tell a wall charger from a PC port while powered off.
+	bool bound_gadget = false;
+	if (axpcharge_cable_policy()) {
+		usb_charge_gadget_bind();
+		bound_gadget = true;
+	}
 	apply_charge_limit();
 
 	int keys = open_keys();
 	int percent = battery_percent(0);
 	int shown_percent = percent;
+	int logged_percent = percent;
+	printf("charge: %d%%\n", percent);
+	fflush(NULL);
 	screen_on = false;
 	light(percent);
 	long shown_until = now_ms() + SHOWN_MS;
@@ -815,13 +851,33 @@ void chargescreen_run_if_wanted(void) {
 			if (keys >= 0) {
 				close(keys);
 			}
+			if (bound_gadget) {
+				usb_charge_gadget_unbind();
+			}
+			wifi_quiet(false);
 			fb_close();
 			font_close();
 			return;
 		}
 
+		// Fast-boot init loads LEDs and cywdhd.ko asynchronously; apply the
+		// charging LED and rfkill Wi-Fi once those background jobs finish.
+		if (!led_ready && access("/tmp/.audio_loading", F_OK) != 0) {
+			led(CHARGE_LED_RED);
+			led_ready = true;
+		}
+		if (!wifi_silenced && access("/tmp/.wifi_loading", F_OK) != 0) {
+			wifi_quiet(true);
+			wifi_silenced = true;
+		}
+
 		axpcharge_tick();
 		percent = battery_percent(percent);
+		if (percent != logged_percent) {
+			logged_percent = percent;
+			printf("charge: %d%%\n", percent);
+			fflush(NULL);
+		}
 		if (screen_on && percent != shown_percent) {
 			shown_percent = percent;
 			paint(percent);
@@ -831,7 +887,7 @@ void chargescreen_run_if_wanted(void) {
 		}
 
 		// Out for a while, not for one read: the supply can blink. The grace is
-		// counted from the boot (CLOCK_MONOTONIC), not from here.
+		// counted from the boot.
 		if (cable_in() || now < CABLE_GRACE_MS) {
 			gone_since = 0;
 		} else if (!gone_since) {
@@ -839,6 +895,9 @@ void chargescreen_run_if_wanted(void) {
 		} else if (now - gone_since >= CABLE_GONE_MS) {
 			printf("charge: the cable is out, powering off\n");
 			fflush(NULL);
+			if (bound_gadget) {
+				usb_charge_gadget_unbind();
+			}
 			chargescreen_mark(CHARGESCREEN_MARK_NONE);
 			led(CHARGE_LED_OFF);
 			dark();

@@ -24,6 +24,11 @@ typedef enum {
 } audio_status_t;
 
 int audio_init();
+// Starts audio_init() on a background thread so ALSA mixer setup and any
+// remaining Blaze kernel audio module loading overlap with database/service
+// init; audio_init_async_wait() joins it before gui_init().
+void audio_init_async_start(void);
+void audio_init_async_wait(void);
 
 // Closes any currently playing file first.
 int audio_play(const char *filepath);
@@ -251,5 +256,14 @@ bool audio_external_begin_latency(int sample_rate, int channels, int bits, int b
 bool audio_external_begin_yielding(int sample_rate, int channels, int bits, int buffer_ms);
 int audio_external_write(const void *frames, int count);
 void audio_external_end(void);
+
+// Whether what the external source writes goes through the effects
+// (src/system/dsp/dsp.h): the equalisers, MSEB, soundfield, crossfeed, mono,
+// balance -- never ReplayGain, which belongs to a file's tags. Off at every
+// begin; turned on by the sources that are music for the headphones (the USB
+// DAC mode, the Bluetooth receiver, AirPlay, the radio), and off again by the
+// USB DAC mode while its host sends DoP, which an effect would turn to noise.
+// Games, the metronome and anything else stay as they are.
+void audio_external_effects(bool on);
 
 #endif // AUDIO_H

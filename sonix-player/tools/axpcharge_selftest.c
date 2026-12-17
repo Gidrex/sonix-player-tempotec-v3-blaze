@@ -35,6 +35,8 @@ static char root[256];
 static uint8_t regs[256];
 static uint64_t fake_ms = 1000;
 static bool i2c_broken;
+static bool reg27_stuck; // REG27h ignores writes, for the read-back check
+static int reg27_writes;
 
 static void rooted(char *out, size_t size, const char *path) { snprintf(out, size, "%s%s", root, path); }
 
@@ -83,6 +85,12 @@ static int fake_ioctl(int fd, unsigned long request, ...) {
 	}
 	struct i2c_smbus_ioctl_data *args = arg;
 	if (args->read_write == I2C_SMBUS_WRITE) {
+		if (args->command == 0x27) {
+			reg27_writes++;
+			if (reg27_stuck) {
+				return 0;
+			}
+		}
 		regs[args->command] = args->data->byte;
 	} else {
 		args->data->byte = regs[args->command];
@@ -114,7 +122,9 @@ static int fake_clock_gettime(clockid_t id, struct timespec *ts) {
 // --- what axpcharge.c calls outside itself ---
 
 static const sysinfo_model_t R1 = {.name = "HiBy R1", .pmic_charger = true};
-static const sysinfo_model_t BLAZE = {.name = "TempoTec V3 Blaze", .pmic_charger = true, .cable_charge_policy = true};
+// power_key_on_ms as in sysinfo.c's table.
+static const sysinfo_model_t BLAZE = {
+	.name = "TempoTec V3 Blaze", .pmic_charger = true, .cable_charge_policy = true, .power_key_on_ms = 512};
 static const sysinfo_model_t *model = &R1;
 static bool vbus, otg_host, suppressed;
 
@@ -122,8 +132,11 @@ const sysinfo_model_t *sysinfo_model(void) { return model; }
 bool usb_vbus_present(void) { return vbus; }
 bool usbaudio_active(void) { return otg_host; }
 void system_suppress_charging(bool s) { suppressed = s; }
+static long power_key_setting = -1; // [power] power_key_on_ms; -1: not in the file
 long config_get_int(const char *section, const char *key, long fallback) {
-	(void)section, (void)key;
+	if (strcmp(section, "power") == 0 && strcmp(key, "power_key_on_ms") == 0 && power_key_setting >= 0) {
+		return power_key_setting;
+	}
 	return fallback;
 }
 void config_set_int(const char *section, const char *key, long value) { (void)section, (void)key, (void)value; }
@@ -251,8 +264,8 @@ static void run(int ms) {
 		if (model->cable_charge_policy) {
 			int limit = node(LIMIT), current = node(CURRENT);
 			assert(limit == 0 || limit == 500);
-			assert(current >= 0 && current <= 1000);
-			assert((regs[0x16] & 7) <= 5 && (regs[0x62] & 0x1f) <= 16);
+			assert(current >= 0 && current <= 1500);
+			assert((regs[0x16] & 7) <= 5 && (regs[0x62] & 0x1f) <= 21);
 		}
 	}
 }
@@ -316,18 +329,27 @@ int main(int argc, char **argv) {
 	run(4000);
 	expect(500, 780, 1, 13, "wall charger, first seconds: not told apart yet");
 	run(4000);
-	expect(0, 1000, 5, 16, "wall charger: 2000 mA in, 1000 mA charge (stock)");
+	expect(0, 1500, 5, 21, "wall charger: 2000 mA in, 1500 mA charge (stock)");
 
 	// The PMIC loses the input limit (a plug detection of its own, say): set again.
 	regs[0x16] = 0x01;
 	run(6000);
-	expect(0, 1000, 5, 16, "wall charger: REG16h found back at 500 mA, set again");
+	expect(0, 1500, 5, 21, "wall charger: REG16h found back at 500 mA, set again");
 
-	// Pulled: the defaults within a second, nothing written to the PMIC.
+	// Brief VBUS blink on an established wall charger (e.g. tcs1421_resume on a
+	// USB-C PD charger): stays at wall limits instead of dropping to 500 mA.
 	vbus = false;
-	regs[0x62] = 0x10;
 	run(1000);
-	expect(500, 780, 1, 16, "unplugged: the driver's defaults, REG62h left alone");
+	expect(0, 1500, 5, 21, "wall charger: 1 s VBUS blink debounced, stays at wall limits");
+	vbus = true;
+	run(1000);
+	expect(0, 1500, 5, 21, "wall charger: VBUS back after blink, stays at wall limits");
+
+	// Pulled: after debounce, back to the driver's defaults, nothing written to the PMIC.
+	vbus = false;
+	regs[0x62] = 0x15;
+	run(3000);
+	expect(500, 780, 1, 21, "unplugged: the driver's defaults, REG62h left alone");
 	regs[0x16] = 0x01;
 	regs[0x62] = 0x0d;
 
@@ -375,7 +397,7 @@ int main(int argc, char **argv) {
 	// two looks: a host at once.
 	vbus = true;
 	run(8000);
-	expect(0, 1000, 5, 16, "wall charger again");
+	expect(0, 1500, 5, 21, "wall charger again");
 	udc("configured");
 	run(1000);
 	expect(500, 500, 1, 11, "wall charger swapped for a PC between two looks: a host");
@@ -383,26 +405,17 @@ int main(int argc, char **argv) {
 	run(1000);
 	udc("not attached");
 
-	// A PC asleep before the plug looks like a wall charger (stock calls it
-	// one too); its port sags at 2000 mA: back to 500 for this cable.
-	udc("suspended");
+	// A smaller wall charger or resistive cable engages AXP2101's hardware
+	// VINDPM without dropping VBUS: do not demote it to 500 mA.
 	vbus = true;
 	run(8000);
-	expect(0, 1000, 5, 16, "PC asleep before the plug: taken for a wall charger");
+	expect(0, 1500, 5, 21, "wall charger before VINDPM: 2000 mA in, 1500 mA charge");
 	regs[0x01] |= 0x08; // VINDPM
-	run(2000);
-	expect(0, 1000, 5, 16, "VINDPM at two looks: still 2000");
-	run(1000);
-	expect(500, 780, 1, 13, "VINDPM at three looks: 500 mA in for this cable");
+	run(10000);
+	expect(0, 1500, 5, 21, "VINDPM active: kept at wall policy (hardware regulates input)");
 	regs[0x01] &= (uint8_t)~0x08;
-	run(20000);
-	expect(500, 780, 1, 13, "VINDPM gone: still 500 until the cable is pulled");
 	vbus = false;
 	run(1000);
-	udc("not attached");
-	vbus = true;
-	run(8000);
-	expect(0, 1000, 5, 16, "a new cable: a wall charger again");
 
 	// The port's protection cuts VBUS soon after the raise: the cable that
 	// comes back stays at 500 mA, and does not trip it again.
@@ -410,7 +423,7 @@ int main(int argc, char **argv) {
 	run(16000);
 	vbus = true;
 	run(8000);
-	expect(0, 1000, 5, 16, "replugged after 16 s: a wall charger");
+	expect(0, 1500, 5, 21, "replugged after 16 s: a wall charger");
 	run(500);
 	vbus = false; // cut within 3 s of the raise
 	run(3000);
@@ -421,7 +434,7 @@ int main(int argc, char **argv) {
 	run(20000);
 	vbus = true;
 	run(8000);
-	expect(0, 1000, 5, 16, "back 20 s later: a wall charger again");
+	expect(0, 1500, 5, 21, "back 20 s later: a wall charger again");
 	vbus = false; // 2 s after the raise again: let that cut age out
 	run(16000);
 	regs[0x62] = 0x0d;
@@ -433,7 +446,7 @@ int main(int argc, char **argv) {
 	expect(0, 500, 5, 11, "wall charger, 500 mA switch on: charge 500 mA");
 	axpcharge_set(false, false);
 	run(1000);
-	expect(0, 1000, 5, 16, "500 mA switch off again: 1000 mA");
+	expect(0, 1500, 5, 21, "500 mA switch off again: 1500 mA");
 
 	// DAC mode with charging off, on a host: a charge current of 0, kept
 	// through the driver's thread, and the indicator hidden.
@@ -504,7 +517,7 @@ int main(int argc, char **argv) {
 	expect(0, 0, 5, 0, "80 % cap: still 0 after a replug and the driver's thread");
 	put(UV, "4150000");
 	run(6000);
-	expect(0, 1000, 5, 16, "80 % cap below 4.23 V: REG64h capped, 1000 mA again");
+	expect(0, 1500, 5, 21, "80 % cap below 4.23 V: REG64h capped, 1500 mA again");
 	assert(regs[0x64] == 0x03);
 
 	// The Blaze never uses the driver's switch.
@@ -512,6 +525,52 @@ int main(int argc, char **argv) {
 	get(SWITCH, text2, sizeof(text2));
 	assert(strcmp(text2, "1") == 0);
 	printf("ok   the driver's charger switch never written on the Blaze\n");
+
+	// The power key's hold to switch on, REG27h. The driver's probe leaves
+	// 0x16 there: IRQLEVEL 1.5 s, OFFLEVEL 6 s, ONLEVEL 1 s.
+	model = &R1;
+	regs[0x27] = 0x16;
+	reg27_writes = 0;
+	axpcharge_apply_power_key_on_time();
+	assert(regs[0x27] == 0x16 && reg27_writes == 0);
+	printf("ok   R1: REG27h not written\n");
+
+	model = &BLAZE;
+	axpcharge_apply_power_key_on_time();
+	assert(regs[0x27] == 0x15 && reg27_writes == 1);
+	printf("ok   Blaze: REG27h 0x16 -> 0x15, ONLEVEL 1 s -> 512 ms, OFFLEVEL and IRQLEVEL kept\n");
+	axpcharge_apply_power_key_on_time();
+	assert(regs[0x27] == 0x15 && reg27_writes == 1);
+	printf("ok   Blaze: already 512 ms, nothing written\n");
+
+	regs[0x27] = 0x3e; // every other field at its longest
+	axpcharge_apply_power_key_on_time();
+	assert(regs[0x27] == 0x3d);
+	printf("ok   Blaze: REG27h 0x3e -> 0x3d, only bits 1:0 change\n");
+
+	static const struct {
+		long setting;
+		uint8_t want;
+	} settings[] = {{2000, 0x17}, {128, 0x14}, {1000, 0x16}, {300, 0x16}, {0, 0x16}};
+	regs[0x27] = 0x16;
+	for (size_t i = 0; i < sizeof(settings) / sizeof(settings[0]); i++) {
+		power_key_setting = settings[i].setting;
+		axpcharge_apply_power_key_on_time();
+		assert(regs[0x27] == settings[i].want);
+	}
+	power_key_setting = -1;
+	printf("ok   power_key_on_ms in the settings: 2000/128/1000 written, 300 and 0 leave it\n");
+
+	regs[0x27] = 0x16;
+	reg27_stuck = true;
+	axpcharge_apply_power_key_on_time();
+	assert(regs[0x27] == 0x16);
+	reg27_stuck = false;
+	i2c_broken = true;
+	axpcharge_apply_power_key_on_time();
+	assert(regs[0x27] == 0x16);
+	i2c_broken = false;
+	printf("ok   a write that does not read back, or no answer: REG27h as it was\n");
 
 	char cmd[300];
 	snprintf(cmd, sizeof(cmd), "rm -rf '%s'", root);

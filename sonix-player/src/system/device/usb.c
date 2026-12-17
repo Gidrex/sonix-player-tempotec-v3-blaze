@@ -899,7 +899,9 @@ static void take_card_back(const char *why) {
 // The watcher's own export and restore, under the same lock.
 static void locked_export(void) {
 	pthread_mutex_lock(&storage_lock);
-	storage_export();
+	if (!dac_owns_usb && !usbaudio_active()) {
+		storage_export();
+	}
 	pthread_mutex_unlock(&storage_lock);
 }
 
@@ -954,6 +956,13 @@ static void *usb_thread(void *arg) {
 		// the CPU every second for the whole night.
 		sleep(power_screen_is_on() ? POLL_SECONDS : POLL_SECONDS_STANDBY);
 
+		// Re-check after sleeping: DAC mode or an external USB audio device
+		// may have taken the controller while this thread was asleep, and
+		// falling through would unbind, rebind, or export over its gadget.
+		if (dac_owns_usb || usbaudio_active()) {
+			continue;
+		}
+
 		// The controller changed hands since the last look: whatever was
 		// known about the cable belongs to the gadget before. And a card
 		// taken back by DAC mode or ADB is not exported any more, whatever
@@ -965,6 +974,7 @@ static void *usb_thread(void *arg) {
 			seen_owner = owner;
 			await_unplug = false;
 			said_adb = false;
+			parked = false;
 		}
 		if (exported && !storage_active) {
 			exported = false;
@@ -1082,6 +1092,52 @@ static void *usb_thread(void *arg) {
 	}
 
 	return NULL;
+}
+
+static bool any_gadget_bound(void) {
+	DIR *dir = opendir("/sys/kernel/config/usb_gadget");
+	if (!dir) {
+		return false;
+	}
+	bool bound = false;
+	struct dirent *de;
+	while (!bound && (de = readdir(dir)) != NULL) {
+		if (de->d_name[0] == '.') {
+			continue;
+		}
+		char path[300];
+		snprintf(path, sizeof(path), "/sys/kernel/config/usb_gadget/%s/UDC", de->d_name);
+		char *content = read_file_content(path);
+		if (!content) {
+			continue;
+		}
+		content[strcspn(content, "\r\n")] = '\0';
+		bound = content[0] != '\0';
+		free(content);
+	}
+	closedir(dir);
+	return bound;
+}
+
+static bool charge_gadget_ours;
+
+void usb_charge_gadget_bind(void) {
+	if (access("/sys/kernel/config", F_OK) != 0) {
+		return;
+	}
+	if (any_gadget_bound()) {
+		return;
+	}
+	ensure_storage_gadget();
+	charge_gadget_ours = true;
+}
+
+void usb_charge_gadget_unbind(void) {
+	if (!charge_gadget_ours) {
+		return;
+	}
+	gadget_unbind();
+	charge_gadget_ours = false;
 }
 
 void usb_start(const char *device, const char *mount_point) {

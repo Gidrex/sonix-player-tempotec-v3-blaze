@@ -47,11 +47,12 @@
 #define FETCH_TIMEOUT_SECS 10
 #define FETCH_CHUNK 32768
 
-// How much to download before starting the decoder. The phone is one hop away,
-// not halfway around the world, so the sizing math qobuzcache needs is not
-// required here: half a megabyte covers the headers of any format and keeps
-// the decoder from catching up with the download immediately.
+// How much to download before starting the decoder. Files with a known
+// Content-Length arrive quickly over LAN; chunked or unknown-length streams
+// (e.g. live transcoded audio from Music Assistant) trickle at playback speed,
+// so they use a smaller prebuffer to avoid stalling in TRANSITIONING.
 #define FETCH_PREBUFFER (512 * 1024)
+#define FETCH_PREBUFFER_STREAM (64 * 1024)
 
 // How often the current position goes to dmrd. The controller draws its
 // progress bar from it; once per second is what the stock firmware does.
@@ -747,8 +748,10 @@ static void *fetch_thread(void *arg) {
 		growfile_progress(job->path, done);
 
 		// Enough to start the decoder, or the whole track if it is shorter
-		// than the prebuffer.
-		if (!started_playing && (done >= FETCH_PREBUFFER || (total > 0 && done >= total))) {
+		// than the prebuffer. Unknown-length / chunked streams use a smaller
+		// threshold so live transcodes start promptly.
+		long prebuf = total > 0 ? FETCH_PREBUFFER : FETCH_PREBUFFER_STREAM;
+		if (!started_playing && (done >= prebuf || (total > 0 && done >= total))) {
 			started_playing = true;
 			push_play(job);
 		}
@@ -781,9 +784,13 @@ done_label:
 	}
 
 	// The whole track arrived but never reached the prebuffer threshold: play
-	// it now rather than stay silent.
+	// it now rather than stay silent. Conversely, if the fetch failed before
+	// playback ever started (and no newer track replaced it), tell dmrd so it
+	// leaves TRANSITIONING/PLAYING cleanly instead of reporting phantom playback.
 	if (ok && !started_playing) {
 		push_play(job);
+	} else if (!ok && !started_playing && generation_now() == job->generation) {
+		control_post("stop");
 	}
 
 	set_fetching(false);
@@ -864,18 +871,34 @@ static void clear_meta(void) {
 }
 
 // Position and duration, for get_position_info and for the heartbeat towards
-// dmrd. Filled in by the UI (see dlna_report_progress).
+// dmrd. Filled in by the UI (see dlna_report_progress / dlna_report_volume).
 static pthread_mutex_t progress_lock = PTHREAD_MUTEX_INITIALIZER;
 static int progress_pos_secs;
 static int progress_dur_secs;
 static int volume_percent = 50;
+static int last_sent_volume = -1;
 
-void dlna_report_playing(const char *path) {
+void dlna_claim_playback(const char *path) {
 	pthread_mutex_lock(&state_lock);
 	snprintf(playing_path, sizeof(playing_path), "%s", path ? path : "");
 	pthread_mutex_unlock(&state_lock);
+}
+
+void dlna_report_playing(const char *path) {
+	pthread_mutex_lock(&state_lock);
 	if (path && path[0]) {
+		snprintf(playing_path, sizeof(playing_path), "%s", path);
+	}
+	bool active = playing_path[0] != '\0';
+	pthread_mutex_unlock(&state_lock);
+	if (active) {
 		control_post("play");
+	}
+}
+
+void dlna_report_paused(void) {
+	if (dlna_owns_playback()) {
+		control_post("pause");
 	}
 }
 
@@ -896,14 +919,35 @@ bool dlna_owns_playback(void) {
 	return own;
 }
 
+void dlna_report_volume(int volume) {
+	if (volume < 0) {
+		volume = 0;
+	} else if (volume > 100) {
+		volume = 100;
+	}
+	bool changed = false;
+	pthread_mutex_lock(&progress_lock);
+	volume_percent = volume;
+	if (volume != last_sent_volume) {
+		last_sent_volume = volume;
+		changed = true;
+	}
+	pthread_mutex_unlock(&progress_lock);
+	if (changed && dlna_running()) {
+		char message[32];
+		snprintf(message, sizeof(message), "set_volume@%d", volume);
+		control_post(message);
+	}
+}
+
 // Called from the UI tick: it is the one that can read audio.c safely and the
 // one that knows the volume in effect.
 void dlna_report_progress(int position_secs, int duration_secs, int volume) {
 	pthread_mutex_lock(&progress_lock);
 	progress_pos_secs = position_secs;
 	progress_dur_secs = duration_secs;
-	volume_percent = volume;
 	pthread_mutex_unlock(&progress_lock);
+	dlna_report_volume(volume);
 }
 
 static void handle(int fd, const char *cmd) {
@@ -1197,6 +1241,10 @@ static void service_start(void) {
 		set_error(tr("dlna_start_failed"));
 		return;
 	}
+	pthread_mutex_lock(&progress_lock);
+	last_sent_volume = -1;
+	pthread_mutex_unlock(&progress_lock);
+
 	pthread_mutex_lock(&ctl_lock);
 	service_up = true;
 	pthread_mutex_unlock(&ctl_lock);

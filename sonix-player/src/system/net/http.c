@@ -249,11 +249,17 @@ typedef struct {
 	tls_conn_t *tls; // NULL on a plain http:// connection
 } conn_t;
 
+// A signal landing on the thread mid-call is not a failure: recv()/send() on a
+// socket with a timeout are never restarted for it (signal(7)), so they are
+// tried again here rather than end a live stream.
 static int conn_read(conn_t *c, void *buf, size_t len) {
 	if (c->tls) {
 		return tls_read(c->tls, buf, (int)len);
 	}
-	ssize_t n = recv(c->fd, buf, len, 0);
+	ssize_t n;
+	do {
+		n = recv(c->fd, buf, len, 0);
+	} while (n < 0 && errno == EINTR);
 	return n < 0 ? -1 : (int)n;
 }
 
@@ -264,7 +270,10 @@ static bool conn_write_all(conn_t *c, const char *data, size_t len) {
 		if (c->tls) {
 			n = tls_write(c->tls, data + sent, (int)(len - sent));
 		} else {
-			ssize_t r = send(c->fd, data + sent, len - sent, MSG_NOSIGNAL);
+			ssize_t r;
+			do {
+				r = send(c->fd, data + sent, len - sent, MSG_NOSIGNAL);
+			} while (r < 0 && errno == EINTR);
 			n = r <= 0 ? -1 : (int)r;
 		}
 		if (n <= 0) {
@@ -883,7 +892,24 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 	return true;
 }
 
-bool http_get(const char *url, char **out, size_t *out_len, size_t limit, int timeout_secs) { return http_get_ex(url, NULL, false, out, out_len, limit, timeout_secs, NULL); }
+// Where a redirect from `from` leads. A relative Location keeps the scheme and
+// authority it came from and "//host/path" only the scheme; an absolute one may
+// switch between http and https, and plenty of hosts answer port 80 with
+// nothing but a redirect to their https self.
+static void redirect_target(const url_t *from, const char *location, char *out, size_t out_size) {
+	const char *scheme = from->secure ? "https" : "http";
+	if (location[0] == '/' && location[1] == '/') {
+		snprintf(out, out_size, "%s:%s", scheme, location);
+	} else if (location[0] == '/') {
+		snprintf(out, out_size, "%s://%s:%d%s", scheme, from->host, from->port, location);
+	} else {
+		snprintf(out, out_size, "%s", location);
+	}
+}
+
+bool http_get(const char *url, char **out, size_t *out_len, size_t limit, int timeout_secs) {
+	return http_get_ex(url, NULL, false, out, out_len, limit, timeout_secs, NULL);
+}
 
 bool http_get_routed(const char *url, http_route_t route, char **out, size_t *out_len, size_t limit, int timeout_secs) {
 	http_req_t req = {.route = route};
@@ -954,16 +980,7 @@ bool http_request(const char *url, const http_req_t *req, char **out, size_t *ou
 			hop_req.content_type = NULL;
 		}
 
-		// A relative Location keeps the scheme and authority it came from; an
-		// absolute one may switch between http and https, and plenty of hosts
-		// answer port 80 with nothing but a redirect to their https self.
-		if (location[0] == '/') {
-			char base[512];
-			snprintf(base, sizeof(base), "%s://%s:%d", u.secure ? "https" : "http", u.host, u.port);
-			snprintf(current, sizeof(current), "%s%s", base, location);
-		} else {
-			snprintf(current, sizeof(current), "%s", location);
-		}
+		redirect_target(&u, location, current, sizeof(current));
 	}
 	return false;
 }
@@ -979,7 +996,42 @@ static conn_t stream_conn(http_stream_t *st) {
 	return c;
 }
 
-static bool stream_open_once(http_stream_t *st, const char *url, http_route_t route, int timeout_secs, int *status_out, char *location, size_t location_size) {
+// conn_read() for a stream, noting in st->end why it came back with nothing.
+// A wake shows up here as a close or an error, so it is looked for first.
+static int stream_conn_read(http_stream_t *st, void *buf, size_t len) {
+	conn_t c = stream_conn(st);
+	int n = conn_read(&c, buf, len);
+	if (n > 0) {
+		return n;
+	}
+	int err = errno;
+	if (__atomic_load_n(&st->woken, __ATOMIC_ACQUIRE)) {
+		st->end = HTTP_STREAM_WOKEN;
+	} else if (n == 0) {
+		st->end = HTTP_STREAM_EOF;
+	} else if (err == EAGAIN || err == EWOULDBLOCK) {
+		st->end = HTTP_STREAM_TIMEOUT;
+	} else {
+		st->end = HTTP_STREAM_IO_ERROR;
+		st->end_errno = err;
+	}
+	return n;
+}
+
+// The body broke its framing at `what`; returns -1 for the caller to pass up.
+// When a read inside a chunk or an ICY block came back short it has already
+// recorded why, and a timeout, an error or a wake is the better answer and
+// stays: only a plain close becomes a framing error, since the body was cut.
+static int stream_framing_error(http_stream_t *st, const char *what) {
+	if (st->end == HTTP_STREAM_READING || st->end == HTTP_STREAM_EOF) {
+		st->end = HTTP_STREAM_FRAMING;
+		st->end_framing = what;
+	}
+	return -1;
+}
+
+static bool stream_open_once(http_stream_t *st, const char *url, http_route_t route, int timeout_secs, int *status_out,
+							 char *location, size_t location_size) {
 	url_t u;
 	if (!url_parse(url, &u)) {
 		return false;
@@ -1003,15 +1055,18 @@ static bool stream_open_once(http_stream_t *st, const char *url, http_route_t ro
 
 	char request[2600];
 	int n = snprintf(request, sizeof(request),
-					 "GET %s HTTP/1.0\r\n" // 1.0: no chunking, no keep-alive to argue about
+					 "GET %s HTTP/1.1\r\n"
 					 "Host: %s\r\n"
 					 "User-Agent: " HTTP_USER_AGENT "\r\n"
 					 "Icy-MetaData: 1\r\n"
 					 "Accept: */*\r\n"
+					 "Accept-Encoding: identity\r\n"
+					 "Connection: close\r\n"
 					 "\r\n",
 					 u.path, host_header);
 	// As above: snprintf returns what it would have written, not what it did.
 	if (n <= 0 || (size_t)n >= sizeof(request) || !conn_write_all(&conn, request, (size_t)n)) {
+		fprintf(stderr, "http: stream %s%s -> request not sent\n", u.host, u.path);
 		conn_close(&conn);
 		return false;
 	}
@@ -1027,6 +1082,7 @@ static bool stream_open_once(http_stream_t *st, const char *url, http_route_t ro
 		return false;
 	}
 	if (status != 200) {
+		fprintf(stderr, "http: stream %s%s -> status %d\n", u.host, u.path, status);
 		conn_close(&conn);
 		return false;
 	}
@@ -1037,11 +1093,19 @@ static bool stream_open_once(http_stream_t *st, const char *url, http_route_t ro
 
 	header_value(headers, "Content-Type", st->content_type, sizeof(st->content_type));
 
-	// The length, when the server states one. A radio station never does (it
-	// does not end), a downloaded file does: this is what turns an endless
-	// spinner into a progress bar.
+	char encoding[64];
+	st->chunked = header_value(headers, "Transfer-Encoding", encoding, sizeof(encoding)) &&
+				  strcasestr(encoding, "chunked") != NULL;
+	st->chunk_eof = false;
+	st->chunk_left = 0;
+	st->chunk_need_crlf = false;
+
+	// The length, when the server states one (ignored when chunked, RFC 7230).
+	// A radio station or live transcoded DLNA stream never sends one.
 	char length_text[32];
-	st->content_length = header_value(headers, "Content-Length", length_text, sizeof(length_text)) ? strtol(length_text, NULL, 10) : 0;
+	st->content_length = (!st->chunked && header_value(headers, "Content-Length", length_text, sizeof(length_text)))
+							 ? strtol(length_text, NULL, 10)
+							 : 0;
 
 	header_value(headers, "icy-name", st->icy_name, sizeof(st->icy_name));
 	header_value(headers, "icy-genre", st->icy_genre, sizeof(st->icy_genre));
@@ -1081,17 +1145,11 @@ bool http_stream_open_routed(http_stream_t *st, const char *url, http_route_t ro
 			return false;
 		}
 
-		if (location[0] == '/') {
-			url_t u;
-			if (!url_parse(current, &u)) {
-				return false;
-			}
-			char base[512];
-			snprintf(base, sizeof(base), "%s://%s:%d", u.secure ? "https" : "http", u.host, u.port);
-			snprintf(current, sizeof(current), "%s%s", base, location);
-		} else {
-			snprintf(current, sizeof(current), "%s", location);
+		url_t u;
+		if (!url_parse(current, &u)) {
+			return false;
 		}
+		redirect_target(&u, location, current, sizeof(current));
 	}
 	return false;
 }
@@ -1112,8 +1170,7 @@ static bool read_raw(http_stream_t *st, char *buf, int len) {
 			continue;
 		}
 
-		conn_t c = stream_conn(st);
-		int n = conn_read(&c, buf + got, (size_t)(len - got));
+		int n = stream_conn_read(st, buf + got, (size_t)(len - got));
 		if (n <= 0) {
 			return false;
 		}
@@ -1122,24 +1179,31 @@ static bool read_raw(http_stream_t *st, char *buf, int len) {
 	return true;
 }
 
+static int read_body_exact(http_stream_t *st, char *buf, int len);
+
 // One ICY metadata block: a length byte (in sixteens) then that many bytes of
 // "StreamTitle='...';StreamUrl='...';", padded with NULs. A length of zero --
 // which is the usual case, most blocks say nothing new -- means nothing
 // follows.
-static bool consume_metadata(http_stream_t *st) {
+//
+// The block is part of the body, so it is read from under the chunked framing
+// like the audio around it. Returns 1 when it was consumed, 0 when the stream
+// ended cleanly where it would have started, -1 on error or truncation.
+static int consume_metadata(http_stream_t *st) {
 	char length_byte;
-	if (!read_raw(st, &length_byte, 1)) {
-		return false;
+	int status = read_body_exact(st, &length_byte, 1);
+	if (status <= 0) {
+		return status;
 	}
 
 	int len = (unsigned char)length_byte * 16;
 	if (len == 0) {
-		return true;
+		return 1;
 	}
 
 	char block[16 * 255 + 1];
-	if (!read_raw(st, block, len)) {
-		return false;
+	if (read_body_exact(st, block, len) <= 0) {
+		return stream_framing_error(st, "the body ended inside an ICY metadata block");
 	}
 	block[len] = '\0';
 
@@ -1180,7 +1244,115 @@ static bool consume_metadata(http_stream_t *st) {
 			}
 		}
 	}
-	return true;
+	return 1;
+}
+
+// Reads up to `len` raw bytes (lead buffer first, then socket).
+static int read_raw_some(http_stream_t *st, void *buf, int len) {
+	if (st->lead_pos < st->lead_len) {
+		int take = st->lead_len - st->lead_pos;
+		if (take > len) {
+			take = len;
+		}
+		memcpy(buf, st->lead + st->lead_pos, (size_t)take);
+		st->lead_pos += take;
+		return take;
+	}
+	int n = stream_conn_read(st, buf, (size_t)len);
+	return n < 0 ? -1 : n;
+}
+
+// Reads one CRLF-terminated line (without terminator) from the raw stream.
+static bool read_raw_line(http_stream_t *st, char *out, size_t out_size) {
+	size_t n = 0;
+	for (;;) {
+		char c;
+		if (!read_raw(st, &c, 1)) {
+			return false;
+		}
+		if (c == '\n') {
+			while (n > 0 && out[n - 1] == '\r') {
+				n--;
+			}
+			out[n] = '\0';
+			return true;
+		}
+		if (n + 1 < out_size) {
+			out[n++] = c;
+		}
+	}
+}
+
+// Reads up to `len` body bytes, stripping Transfer-Encoding: chunked framing
+// when present. Returns >0 bytes, 0 at clean EOF, or -1 on error/truncation.
+static int read_body_some(http_stream_t *st, void *buf, int len) {
+	if (!st->chunked) {
+		return read_raw_some(st, buf, len);
+	}
+	if (st->chunk_eof) {
+		return 0;
+	}
+	while (st->chunk_left == 0) {
+		char line[64];
+		if (st->chunk_need_crlf) {
+			if (!read_raw_line(st, line, sizeof(line)) || line[0] != '\0') {
+				return stream_framing_error(st, "a chunk not followed by CRLF"); // not as long as it said
+			}
+			st->chunk_need_crlf = false;
+		}
+		if (!read_raw_line(st, line, sizeof(line))) {
+			return stream_framing_error(st, "the connection closed without the final 0-size chunk");
+		}
+		char *semi = strchr(line, ';');
+		if (semi) {
+			*semi = '\0';
+		}
+		char *p = line;
+		while (*p == ' ' || *p == '\t') {
+			p++;
+		}
+		// Hex digits and nothing else but trailing blanks: strtol() alone would
+		// also take a sign, a "0x" or whatever follows the last digit.
+		size_t digits = strspn(p, "0123456789abcdefABCDEF");
+		if (digits == 0 || p[digits + strspn(p + digits, " \t")] != '\0') {
+			return stream_framing_error(st, "a chunk size line that is not hex");
+		}
+		errno = 0;
+		long sz = strtol(p, NULL, 16);
+		if (errno != 0) {
+			return stream_framing_error(st, "a chunk size too large for a long");
+		}
+		if (sz == 0) {
+			st->chunk_eof = true;
+			st->end = HTTP_STREAM_EOF;
+			return 0;
+		}
+		st->chunk_left = sz;
+		st->chunk_need_crlf = true;
+	}
+
+	int want = (long)len > st->chunk_left ? (int)st->chunk_left : len;
+	int n = read_raw_some(st, buf, want);
+	if (n <= 0) {
+		return stream_framing_error(st, "the connection closed partway through a chunk");
+	}
+	st->chunk_left -= n;
+	return n;
+}
+
+// Reads exactly `len` body bytes, across as many chunks as it takes. Returns 1
+// when they are all there, 0 at clean EOF before the first of them, -1 on error
+// or when the body ends partway.
+static int read_body_exact(http_stream_t *st, char *buf, int len) {
+	int got = 0;
+	while (got < len) {
+		int n = read_body_some(st, buf + got, len - got);
+		if (n <= 0) {
+			return n == 0 && got == 0 ? 0 : -1;
+		}
+		got += n;
+	}
+	return 1;
 }
 
 int http_stream_read(http_stream_t *st, void *buf, int len) {
@@ -1188,47 +1360,24 @@ int http_stream_read(http_stream_t *st, void *buf, int len) {
 		return -1;
 	}
 
-	// Without ICY metadata every byte on the socket is audio.
+	// Without ICY metadata every body byte is audio.
 	if (st->icy_metaint <= 0) {
-		if (st->lead_pos < st->lead_len) {
-			int take = st->lead_len - st->lead_pos;
-			if (take > len) {
-				take = len;
-			}
-			memcpy(buf, st->lead + st->lead_pos, (size_t)take);
-			st->lead_pos += take;
-			return take;
-		}
-		conn_t c = stream_conn(st);
-		int n = conn_read(&c, buf, (size_t)len);
-		return n < 0 ? -1 : n;
+		return read_body_some(st, buf, len);
 	}
 
 	// With it, hand back at most what is left before the next metadata block.
 	if (st->meta_countdown == 0) {
-		if (!consume_metadata(st)) {
-			return 0;
+		int status = consume_metadata(st);
+		if (status <= 0) {
+			return status;
 		}
 		st->meta_countdown = st->icy_metaint;
 	}
 
 	int want = len < st->meta_countdown ? len : st->meta_countdown;
-
-	int got = 0;
-	if (st->lead_pos < st->lead_len) {
-		got = st->lead_len - st->lead_pos;
-		if (got > want) {
-			got = want;
-		}
-		memcpy(buf, st->lead + st->lead_pos, (size_t)got);
-		st->lead_pos += got;
-	} else {
-		conn_t c = stream_conn(st);
-		int n = conn_read(&c, buf, (size_t)want);
-		if (n <= 0) {
-			return n == 0 ? 0 : -1;
-		}
-		got = n;
+	int got = read_body_some(st, buf, want);
+	if (got <= 0) {
+		return got == 0 ? 0 : -1;
 	}
 
 	st->meta_countdown -= got;
@@ -1237,8 +1386,33 @@ int http_stream_read(http_stream_t *st, void *buf, int len) {
 
 void http_stream_wake(http_stream_t *st) {
 	if (st && st->fd >= 0) {
+		__atomic_store_n(&st->woken, true, __ATOMIC_RELEASE); // before the read it ends can look
 		shutdown(st->fd, SHUT_RDWR);
 	}
+}
+
+const char *http_stream_end_text(const http_stream_t *st, char *buf, size_t size) {
+	switch (st->end) {
+	case HTTP_STREAM_READING:
+		break;
+	case HTTP_STREAM_EOF:
+		return "the server closed the stream (clean EOF)";
+	case HTTP_STREAM_TIMEOUT:
+		return "nothing received within the receive timeout (EAGAIN)";
+	case HTTP_STREAM_IO_ERROR:
+		if (st->end_errno == 0) {
+			return "TLS read failed (a TLS error, no errno)";
+		}
+		snprintf(buf, size, "%s read failed: %s (errno %d)", st->tls ? "TLS" : "socket", strerror(st->end_errno),
+				 st->end_errno);
+		return buf;
+	case HTTP_STREAM_FRAMING:
+		snprintf(buf, size, "chunked/ICY framing error: %s", st->end_framing);
+		return buf;
+	case HTTP_STREAM_WOKEN:
+		return "stopped on purpose (http_stream_wake)";
+	}
+	return "no reason recorded";
 }
 
 void http_stream_close(http_stream_t *st) {

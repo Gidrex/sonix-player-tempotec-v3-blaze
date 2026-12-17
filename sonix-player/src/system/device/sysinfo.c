@@ -79,6 +79,24 @@ static const sysinfo_model_t MODELS[] = {
 		// Its stock hiby_player raises the PMIC's input limit for a wall
 		// charger; the driver alone leaves it at 500 mA.
 		.cable_charge_policy = true,
+		// axp2101.ko's probe sets 1 s at every boot; half a second still
+		// takes a deliberate press, not a brush in a pocket.
+		.power_key_on_ms = 512,
+		// 320 px across: text drawn on the stripes. BGR read off photographs
+		// of white text on the screen (red fringe on the right of every stroke,
+		// blue on the left, the same across the whole picture); Developer
+		// options can turn it round or off.
+		.subpixel_order = 2,
+		// With MiSans Medium the strokes already have their weight; the
+		// steeper curves were for the thinner Regular.
+		.text_contrast = 0,
+		// Covers shrunk to 320 px or less: a touch of sharpening, and a dither
+		// against the 16-bit panel's steps in skies and gradients.
+		.image_sharpen = 1,
+		// Stock config.json USB DAC identity, distinct from storage (0x32BB:0x0101).
+		.dac_vid = "0x22E1",
+		.dac_pid = "0xF008",
+		.dac_manufacturer = "TempoTec",
 	},
 };
 

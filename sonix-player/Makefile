@@ -5,6 +5,10 @@ HOST_BIN = sonix_player_host
 TARGET_BIN = sonix_player
 # Built from launcher/, see "sonix_launch" below.
 LAUNCH_BIN = sonix_launch
+# Built from dmrd/, see "dmrd" below.
+DMRD_BIN = dmrd
+# Built from btattach/, see "sonix_btattach" below.
+BTATTACH_BIN = sonix_btattach
 
 # The unstripped copy of the target binary, kept beside the stripped one.
 #
@@ -194,7 +198,11 @@ TIMER_WRAP = -Wl,--wrap=lv_timer_create -Wl,--wrap=lv_timer_set_cb -Wl,--wrap=lv
 # Three LVGL functions with a shortcut in front of them, for the cost of
 # building pages: src/gui/shell/lvglfast.c says which and why.
 LVGL_FAST_WRAP = -Wl,--wrap=lv_display_send_event -Wl,--wrap=lv_obj_get_display \
-				 -Wl,--wrap=lv_text_ap_strlen -Wl,--wrap=lv_text_ap_proc
+				 -Wl,--wrap=lv_text_ap_strlen -Wl,--wrap=lv_text_ap_proc \
+				 $(SUBPIXEL_WRAP)
+# Text drawn on the panel's colour stripes and the glyph contrast curve:
+# src/gui/fonts/subpixel.c says which and why.
+SUBPIXEL_WRAP = -Wl,--wrap=lv_draw_sw_label -Wl,--wrap=lv_draw_sw_letter -Wl,--wrap=lv_freetype_font_delete
 HOST_LDFLAGS = $(TIMER_WRAP) $(LVGL_FAST_WRAP) $(shell sdl2-config --libs) -lpthread -lm -ldl -lasound $(shell pkg-config --libs freetype2) \
 			   $(shell pkg-config --libs opusfile wavpack)
 #
@@ -293,7 +301,7 @@ TARGET_OBJS += build_target/icons-$(PANEL_WIDTH).o
 
 $(ICONS_GEN): tools/svg_to_lvgl.py $(wildcard assets/icons/*)
 	@mkdir -p $(dir $@)
-	$(ICON_PYTHON) tools/svg_to_lvgl.py --width $(PANEL_WIDTH) --out $(dir $@)
+	$(ICON_PYTHON) tools/svg_to_lvgl.py --width $(PANEL_WIDTH) --snap --out $(dir $@)
 
 build_host/icons-$(PANEL_WIDTH).o: $(ICONS_GEN)
 	$(CC) $(HOST_CFLAGS) -c $< -o $@
@@ -354,7 +362,7 @@ build_host/lvgl/%.o: $(LVGL_DIR)/%.c
 	@mkdir -p $(dir $@)
 	$(CC) $(HOST_CFLAGS) -c $< -o $@
 
-target: $(TARGET_BIN) $(LAUNCH_BIN) compile_commands.json
+target: $(TARGET_BIN) $(LAUNCH_BIN) $(DMRD_BIN) $(BTATTACH_BIN) compile_commands.json
 
 $(TARGET_BIN): $(TARGET_OBJS) $(PANEL_WIDTH_STAMP)
 	$(TARGET_LD) -o $@ $(TARGET_OBJS) $(TARGET_LDFLAGS)
@@ -380,6 +388,40 @@ $(LAUNCH_BIN): launcher/sonix_launch.c $(CROSS_CC)
 	$(CROSS_CC) $(LAUNCH_CFLAGS) -o $@ $<
 	@if [ -x "$(CROSS_STRIP)" ]; then $(CROSS_STRIP) $@; fi
 	@echo "sonix_launch: $$(wc -c < $@) bytes"
+
+# ---------------------------------------------------------------------------
+# dmrd
+#
+# Clean UPnP AV MediaRenderer replacing the stock HiBy binary (dmrd/dmrd.c).
+# Linked only against glibc 2.22 + libpthread so it has no libupnp dependency
+# and passes the same glibc ABI check as sonix_player.
+# ---------------------------------------------------------------------------
+
+DMRD_CFLAGS = -Os -Wall -Wextra -D_FILE_OFFSET_BITS=64 -march=mips32r2 -mno-madd4 -mplt \
+			  -ffunction-sections -fdata-sections -include src/system/core/glibc_compat.h
+DMRD_LDFLAGS = -Wl,--gc-sections -lpthread
+
+$(DMRD_BIN): renderer/dmrd.c $(CROSS_CC)
+	$(CROSS_CC) $(DMRD_CFLAGS) -o $@ $< $(DMRD_LDFLAGS)
+	@$(MAKE) --no-print-directory check-abi-bin ABI_BIN=$@
+	@if [ -x "$(CROSS_STRIP)" ]; then $(CROSS_STRIP) $@; fi
+	@echo "dmrd: $$(wc -c < $@) bytes"
+
+# ---------------------------------------------------------------------------
+# sonix_btattach
+#
+# Loads the Bluetooth chip's firmware and attaches hci0, in place of the stock
+# brcm_patchram_plus and without its four-second wait (btattach/sonix_btattach.c).
+# The player starts it when it is there and falls back to patchram when it is
+# not, or when it fails. Same glibc ABI rule as dmrd; the packer takes it from
+# next to itself.
+# ---------------------------------------------------------------------------
+
+$(BTATTACH_BIN): btattach/sonix_btattach.c $(CROSS_CC)
+	$(CROSS_CC) $(DMRD_CFLAGS) -o $@ $< -Wl,--gc-sections
+	@$(MAKE) --no-print-directory check-abi-bin ABI_BIN=$@
+	@if [ -x "$(CROSS_STRIP)" ]; then $(CROSS_STRIP) $@; fi
+	@echo "sonix_btattach: $$(wc -c < $@) bytes"
 
 # ---------------------------------------------------------------------------
 # Splitting the link output in two
@@ -425,30 +467,34 @@ CROSS_READELF ?= $(ROCKBOX_TOOLCHAIN_DIR)/bin/mipsel-rockbox-linux-gnu-readelf
 DEVICE_GLIBC_MAJOR = 2
 DEVICE_GLIBC_MINOR = 22
 
-.PHONY: check-abi
+.PHONY: check-abi check-abi-bin
 check-abi:
+	@$(MAKE) --no-print-directory check-abi-bin ABI_BIN=$(TARGET_BIN)
+
+check-abi-bin:
 	@if [ ! -x "$(CROSS_READELF)" ]; then \
 		echo "check-abi: $(CROSS_READELF) is not there, check skipped"; \
 		exit 0; \
 	fi; \
-	bad=$$($(CROSS_READELF) --dyn-syms -W $(TARGET_BIN) 2>/dev/null \
+	bad=$$($(CROSS_READELF) --dyn-syms -W $(ABI_BIN) 2>/dev/null \
 		| awk '{ for (i = 1; i <= NF; i++) if (match($$i, /@GLIBC_[0-9.]+$$/)) { \
 			ver = substr($$i, RSTART + 7); n = split(ver, v, "."); \
 			if (v[1] > $(DEVICE_GLIBC_MAJOR) || (v[1] == $(DEVICE_GLIBC_MAJOR) && v[2] > $(DEVICE_GLIBC_MINOR))) print "  " $$i; \
 		} }' | sort -u); \
 	if [ -n "$$bad" ]; then \
 		echo ""; \
-		echo "*** ERROR: the binary asks for symbols the device does not have."; \
+		echo "*** ERROR: $(ABI_BIN) asks for symbols the device does not have."; \
 		echo "*** The device has glibc $(DEVICE_GLIBC_MAJOR).$(DEVICE_GLIBC_MINOR); these want more:"; \
 		echo "$$bad"; \
 		echo ""; \
-		echo "*** As it stands the binary DOES NOT START, and the device boot loops."; \
+		echo "*** As it stands the binary DOES NOT START."; \
 		echo "*** Add a .symver in src/system/core/glibc_compat.h, which explains how."; \
 		echo ""; \
-		rm -f $(TARGET_BIN) $(TARGET_DEBUG_BIN); \
+		rm -f $(ABI_BIN); \
+		if [ "$(ABI_BIN)" = "$(TARGET_BIN)" ]; then rm -f $(TARGET_DEBUG_BIN); fi; \
 		exit 1; \
 	fi; \
-	echo "check-abi: no symbol beyond glibc $(DEVICE_GLIBC_MAJOR).$(DEVICE_GLIBC_MINOR)."
+	echo "check-abi ($(ABI_BIN)): no symbol beyond glibc $(DEVICE_GLIBC_MAJOR).$(DEVICE_GLIBC_MINOR)."
 
 # The host self-checks in tools/*_selftest.c, built straight from the sources
 # with plain gcc: no SDL, no bundled libraries, nothing from make host. Each
@@ -457,9 +503,26 @@ TEST_DIR = build_test
 IMAGE_TEST_SRCS = src/system/image/art_shrink.c src/system/image/jpeg_scaled.c src/system/image/png_scaled.c \
 				  src/system/image/png_write.c src/system/image/stb_image_impl.c
 
+# The decoders tools/mp3seek_selftest.c links against: every one but decode.c,
+# which it includes to reach the MP3 index. MP3_REPRO=<file.mp3> adds a file
+# of one's own (the hour-long one from the seek report is not in git).
+MP3SEEK_TEST_SRCS = $(filter-out src/system/decode/decode.c,$(wildcard src/system/decode/*.c)) \
+					src/system/decode/alac/alac.c src/system/decode/ape/apecore.c src/system/library/cue.c \
+					src/system/library/charset.c
+MP3_REPRO ?=
+
 .PHONY: test test-network
 test:
 	@mkdir -p $(TEST_DIR)
+	$(CC) -O2 -Wall -Wextra -I. tools/cue_selftest.c src/system/library/cue.c src/system/library/charset.c -lpthread \
+		-o $(TEST_DIR)/cue_selftest
+	$(TEST_DIR)/cue_selftest $(TEST_DIR)
+	$(CC) -O2 -Wall -I. -DHOST_BUILD -D_FILE_OFFSET_BITS=64 $(shell pkg-config --cflags opusfile wavpack) \
+		'-DMP3_ASYNC_BYTES=(256L * 1024)' tools/mp3seek_selftest.c $(MP3SEEK_TEST_SRCS) \
+		$(shell pkg-config --libs opusfile wavpack) -lpthread -lm -o $(TEST_DIR)/mp3seek_selftest
+	$(TEST_DIR)/mp3seek_selftest $(TEST_DIR) $(MP3_REPRO) > $(TEST_DIR)/mp3seek_selftest.log 2>&1 || \
+		{ grep -v '^decode:' $(TEST_DIR)/mp3seek_selftest.log; false; }
+	@grep -E 'sample-exact|refused|skipped|passed' $(TEST_DIR)/mp3seek_selftest.log | grep -v '^decode:'
 	$(CC) -O2 -Wall -DHOST_BUILD -I. -I$(LVGL_DIR) tools/batterystats_selftest.c -lm -o $(TEST_DIR)/batterystats_selftest
 	$(TEST_DIR)/batterystats_selftest
 	$(CC) -O2 -Wall -I. tools/dsd_selftest.c src/system/decode/dsd.c -lpthread -lm -o $(TEST_DIR)/dsd_selftest
@@ -471,11 +534,18 @@ test:
 	$(TEST_DIR)/wifi_selftest $(TEST_DIR)
 	$(CC) -O2 -Wall -I. tools/axpcharge_selftest.c -o $(TEST_DIR)/axpcharge_selftest
 	$(TEST_DIR)/axpcharge_selftest $(TEST_DIR) > $(TEST_DIR)/axpcharge_selftest.log
-	$(CC) -O2 -Wall -I. tools/direct_selftest.c src/system/audio/eq.c src/system/audio/replaygain.c \
-		src/system/core/config.c -lpthread -lm -o $(TEST_DIR)/direct_selftest
+	$(CC) -O2 -Wall -I. tools/direct_selftest.c src/system/dsp/dsp.c src/system/audio/eq.c \
+		src/system/audio/replaygain.c src/system/core/config.c -lpthread -lm -o $(TEST_DIR)/direct_selftest
 	$(TEST_DIR)/direct_selftest $(TEST_DIR) > $(TEST_DIR)/direct_selftest.log 2>&1
 	$(MAKE) -f tools/yandex.mk test
 	$(MAKE) test-network
+	$(CC) -O2 -Wall -I. tools/usbdac_selftest.c -o $(TEST_DIR)/usbdac_selftest
+	$(TEST_DIR)/usbdac_selftest $(TEST_DIR)
+	$(CC) -O2 -Wall -Wextra -I. renderer/dmrd.c -lpthread -o $(TEST_DIR)/dmrd_host
+	$(CC) -O2 -Wall -I. tools/http_stream_selftest.c src/system/net/http.c src/system/net/tls.c \
+		src/system/core/config.c -ldl -lpthread -lresolv -o $(TEST_DIR)/http_stream_selftest
+	python3 tools/dlna_selftest.py $(TEST_DIR)/dmrd_host $(TEST_DIR)/http_stream_selftest
+	$(MAKE) --no-print-directory bench
 	@echo "test: all self-checks passed."
 
 test-network:
@@ -483,6 +553,24 @@ test-network:
 	$(CC) -O1 -g -Wall -Wextra -Werror -I. tools/http_proxy_probe.c src/system/net/http.c \
 		src/system/net/tls.c src/system/core/config.c -ldl -lpthread -lresolv -o $(TEST_DIR)/http_proxy_probe
 	python3 tools/http_proxy_selftest.py $(TEST_DIR)/http_proxy_probe
+
+# The audio bench (tools/audiobench.c): the real effects code, through the
+# entry points audio.c calls, measured against fixed targets, with today's
+# known failures in tools/audiobench-conocidos.txt.
+AUDIOBENCH_SRCS = src/system/dsp/dsp.c src/system/dsp/downmix.c src/system/dsp/resample.c src/system/audio/speed.c \
+				  src/system/audio/eq.c \
+				  src/system/audio/replaygain.c \
+				  src/system/core/config.c src/system/decode/dsd.c
+AUDIOBENCH_HDRS = tools/audiobench_signals.h src/system/dsp/dsp.h src/system/dsp/downmix.h src/system/dsp/resample.h src/system/audio/speed.h src/system/audio/effects.h \
+				  src/system/audio/eq.h src/system/audio/replaygain.h
+
+$(TEST_DIR)/audiobench: tools/audiobench.c $(AUDIOBENCH_HDRS) $(AUDIOBENCH_SRCS)
+	@mkdir -p $(TEST_DIR)
+	$(CC) -O2 -Wall -I. tools/audiobench.c $(AUDIOBENCH_SRCS) -lpthread -lm -o $@
+
+.PHONY: bench
+bench: $(TEST_DIR)/audiobench
+	$(TEST_DIR)/audiobench $(TEST_DIR) tools/audiobench-conocidos.txt
 
 # The flags every target object was compiled with, the optimisation levels
 # included. Rewritten only when they differ, so a change of flags rebuilds
@@ -512,7 +600,7 @@ compile_commands.json:
 	@python3 generate_compile_commands.py
 
 clean:
-	rm -rf build_host build_target build_gen $(TEST_DIR) $(HOST_BIN) $(TARGET_BIN) $(TARGET_DEBUG_BIN) $(LAUNCH_BIN) compile_commands.json compile_flags.txt
+	rm -rf build_host build_target build_gen $(TEST_DIR) $(HOST_BIN) $(TARGET_BIN) $(TARGET_DEBUG_BIN) $(LAUNCH_BIN) $(DMRD_BIN) $(BTATTACH_BIN) compile_commands.json compile_flags.txt
 
 # The bundled libraries and their extracted sources. The downloaded tarballs stay.
 .PHONY: libs-clean
